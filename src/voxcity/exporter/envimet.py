@@ -31,6 +31,16 @@ from ..geoprocessor.raster import apply_operation, translate_array, group_and_la
 from ..geoprocessor.utils import get_city_country_name_from_rectangle, get_timezone_info
 from ..utils.lc import convert_land_cover
 from ..models import VoxCity
+from ..utils.logging import get_logger
+
+_logger = get_logger(__name__)
+
+__all__ = [
+    "EnvimetExporter",
+    "export_inx",
+    "generate_edb_file",
+    "generate_lad_profile",
+]
 
 def array_to_string(arr):
     """Convert a 2D numpy array to a string representation with comma-separated values.
@@ -48,7 +58,7 @@ def array_to_string(arr):
         
     Example:
         >>> arr = np.array([[1, 2], [3, 4]])
-        >>> print(array_to_string(arr))
+        >>> _logger.info(array_to_string(arr))
              1,2
              3,4
     """
@@ -69,7 +79,7 @@ def array_to_string_with_value(arr, value):
         
     Example:
         >>> arr = np.zeros((2, 2))
-        >>> print(array_to_string_with_value(arr, '0'))
+        >>> _logger.info(array_to_string_with_value(arr, '0'))
              0,0
              0,0
     """
@@ -89,17 +99,27 @@ def array_to_string_int(arr):
         
     Example:
         >>> arr = np.array([[1.6, 2.3], [3.7, 4.1]])
-        >>> print(array_to_string_int(arr))
+        >>> _logger.info(array_to_string_int(arr))
              2,2
              4,4
     """
     return '\n'.join('     ' + ','.join(str(int(cell+0.5)) for cell in row) for row in arr)
 
-def prepare_grids(building_height_grid_ori, building_id_grid_ori, canopy_height_grid_ori, land_cover_grid_ori, dem_grid_ori, meshsize, land_cover_source):
+
+def envimet_matrix_to_string(arr):
+    """Serialize a SOUTH_UP grid as ENVI-met north-first matrix-data."""
+    return array_to_string(arr[::-1])
+
+
+def envimet_matrix_to_string_int(arr):
+    """Serialize a SOUTH_UP numeric grid as ENVI-met north-first matrix-data."""
+    return array_to_string_int(arr[::-1])
+
+def prepare_grids(building_height_grid_ori, building_id_grid_ori, canopy_height_grid_ori, land_cover_grid_ori, dem_grid_ori, meshsize, land_cover_source, envimet_mapping=None):
     """Prepare and process input grids for ENVI-met model.
     
     This function performs several key transformations on input grids:
-    1. Flips grids vertically to match ENVI-met coordinate system
+    1. Keeps grids in uv_m/SOUTH_UP layout for internal processing
     2. Handles missing values and border conditions
     3. Converts land cover classes to ENVI-met vegetation and material codes
     4. Processes building IDs and heights
@@ -113,6 +133,15 @@ def prepare_grids(building_height_grid_ori, building_id_grid_ori, canopy_height_
         dem_grid_ori (numpy.ndarray): Original DEM grid (meters)
         meshsize (float): Size of mesh cells in meters
         land_cover_source (str): Source of land cover data for class conversion
+        envimet_mapping (dict, optional): Custom mapping from land cover class indices
+            (1-based) to ENVI-met IDs, overriding the defaults. Each value is a dict
+            with optional ``'veg'`` (simple plant ID) and/or ``'mat'`` (soil profile ID)
+            keys. Only provided keys are overridden; others keep their defaults.
+            Tree vegetation mapping (key 5 ``'veg'``) is ignored.
+            Example::
+
+                {2: {'veg': '0200H1'}, 11: {'mat': '0200PP'},
+                 7: {'veg': '0200XX', 'mat': '0200WW'}}
         
     Returns:
         tuple: Processed grids:
@@ -128,9 +157,9 @@ def prepare_grids(building_height_grid_ori, building_id_grid_ori, canopy_height_
         - DEM is normalized to minimum elevation
         - Land cover is converted based on source-specific mapping
     """
-    # Flip building height grid vertically and replace NaN with 10m height
-    building_height_grid = np.flipud(np.nan_to_num(building_height_grid_ori, nan=10.0)).copy()
-    building_id_grid = np.flipud(building_id_grid_ori)
+    # Inputs arrive in uv_m (SOUTH_UP) layout after Phase 3.
+    building_height_grid = np.nan_to_num(building_height_grid_ori, nan=10.0).copy()
+    building_id_grid = building_id_grid_ori.copy()
     
     # Set border cells to 0 height
     building_height_grid[0, :] = building_height_grid[-1, :] = building_height_grid[:, 0] = building_height_grid[:, -1] = 0
@@ -144,7 +173,7 @@ def prepare_grids(building_height_grid_ori, building_id_grid_ori, canopy_height_
         # All other sources need remapping to standard indices
         land_cover_grid_converted = convert_land_cover(land_cover_grid_ori, land_cover_source=land_cover_source)        
 
-    land_cover_grid = np.flipud(land_cover_grid_converted).copy()
+    land_cover_grid = land_cover_grid_converted.copy()
 
     # Dictionary mapping land cover types to vegetation codes
     # Standard 1-based indices: 1=Bareland, 2=Rangeland, 3=Shrub, 4=Agriculture, 5=Tree, 
@@ -160,7 +189,6 @@ def prepare_grids(building_height_grid_ori, building_id_grid_ori, canopy_height_
         7: '0200XX',  # Wet land
         8: ''  # Mangroves
     }
-    land_cover_veg_grid = translate_array(land_cover_grid, veg_translation_dict)
 
     # Dictionary mapping land cover types to material codes
     mat_translation_dict = {
@@ -179,11 +207,21 @@ def prepare_grids(building_height_grid_ori, building_id_grid_ori, canopy_height_
         13: '000000', # Building
         14: '000000', # No Data
     }
+
+    # Apply user overrides from envimet_mapping
+    if envimet_mapping:
+        for cls, ids in envimet_mapping.items():
+            if 'veg' in ids and cls != 5:  # Tree vegetation is not customizable
+                veg_translation_dict[cls] = ids['veg']
+            if 'mat' in ids:
+                mat_translation_dict[cls] = ids['mat']
+
+    land_cover_veg_grid = translate_array(land_cover_grid, veg_translation_dict)
     land_cover_mat_grid = translate_array(land_cover_grid, mat_translation_dict)
 
     # Process canopy and DEM grids
     canopy_height_grid = canopy_height_grid_ori.copy()
-    dem_grid = np.flipud(dem_grid_ori).copy() - np.min(dem_grid_ori)
+    dem_grid = dem_grid_ori.copy() - np.min(dem_grid_ori)
 
     return building_height_grid, building_id_grid, land_cover_veg_grid, land_cover_mat_grid, canopy_height_grid, dem_grid
 
@@ -210,6 +248,11 @@ def create_xml_content(building_height_grid, building_id_grid, land_cover_veg_gr
             - verticalStretch (float): Vertical stretch factor
             - startStretch (float): Height to start stretching
             - min_grids_Z (int): Minimum vertical grid cells
+            - common_wall_material (str): ENVI-met wall material ID (default '000000')
+            - common_roof_material (str): ENVI-met roof material ID (default '000000')
+            - rooftop_vegetation (bool): If True, keep 1D vegetation (grass, shrubs)
+              on cells that also contain buildings (green roofs). If False (default),
+              remove 1D vegetation from building cells.
             
     Returns:
         str: Complete XML content for INX file
@@ -267,8 +310,8 @@ def create_xml_content(building_height_grid, building_id_grid, land_cover_veg_gr
          <locationTimeZone_Longitude> $locationTimeZone_Longitude$ </locationTimeZone_Longitude>
       </locationData>
       <defaultSettings>
-         <commonWallMaterial> 000000 </commonWallMaterial>
-         <commonRoofMaterial> 000000 </commonRoofMaterial>
+         <commonWallMaterial> $commonWallMaterial$ </commonWallMaterial>
+         <commonRoofMaterial> $commonRoofMaterial$ </commonRoofMaterial>
       </defaultSettings>
       <buildings2D>
          <zTop type="matrix-data" dataI="$grids-I$" dataJ="$grids-J$">
@@ -343,7 +386,7 @@ def create_xml_content(building_height_grid, building_id_grid, land_cover_veg_gr
     # Ensure no None values are passed to replace()
     for placeholder, value in placeholders.items():
         if value is None:
-            print(f"Warning: {placeholder} is None, using fallback value")
+            _logger.warning(f"Warning: {placeholder} is None, using fallback value")
             if placeholder == "$locationName$":
                 value = "Unknown Location/ Unknown Country"
             elif placeholder == "$locationTimeZone_Name$":
@@ -394,7 +437,7 @@ def create_xml_content(building_height_grid, building_id_grid, land_cover_veg_gr
         min_n = find_min_n(a, r, S_target, max_n=1000000)
         if min_n is None:
             # Fallback to non-telescoping grid if calculation fails
-            print("Warning: Telescoping grid calculation failed, using uniform grid")
+            _logger.warning("Warning: Telescoping grid calculation failed, using uniform grid")
             grids_Z = max(int(np.max(building_on_dem_grid)/meshsize + 0.5) * domain_building_max_height_ratio, min_grids_Z)
         else:
             grids_Z_tent = int(np.max(building_on_dem_grid)/meshsize + 0.5) + min_n
@@ -410,6 +453,10 @@ def create_xml_content(building_height_grid, building_id_grid, land_cover_veg_gr
     # Set grid cell sizes
     dx, dy, dz_base = meshsize, meshsize, meshsize
 
+    # Resolve building material settings
+    common_wall_material = kwargs.get('common_wall_material', '000000')
+    common_roof_material = kwargs.get('common_roof_material', '000000')
+
     # Replace grid-related placeholders
     grid_placeholders = {
         "$grids-I$": str(grids_I),
@@ -421,30 +468,40 @@ def create_xml_content(building_height_grid, building_id_grid, land_cover_veg_gr
         "$useTelescoping_grid$": str(useTelescoping_grid),
         "$verticalStretch$": str(verticalStretch),
         "$startStretch$": str(startStretch),
+        "$commonWallMaterial$": common_wall_material,
+        "$commonRoofMaterial$": common_roof_material,
     }
 
     for placeholder, value in grid_placeholders.items():
         xml_template = xml_template.replace(placeholder, value)
 
     # Replace matrix data placeholders with actual grid data
-    xml_template = xml_template.replace("$zTop$", array_to_string(building_height_grid))
+    xml_template = xml_template.replace("$zTop$", envimet_matrix_to_string(building_height_grid))
     xml_template = xml_template.replace("$zBottom$", array_to_string_with_value(building_height_grid, '0'))
     xml_template = xml_template.replace("$fixedheight$", array_to_string_with_value(building_height_grid, '0'))
 
     # Process and add building numbers
     building_nr_grid = group_and_label_cells(building_id_grid)
-    xml_template = xml_template.replace("$buildingNr$", array_to_string(building_nr_grid))
+    xml_template = xml_template.replace("$buildingNr$", envimet_matrix_to_string(building_nr_grid))
 
     # Add vegetation data
-    xml_template = xml_template.replace("$ID_plants1D$", array_to_string(land_cover_veg_grid))
+    # Optionally remove 1D vegetation from building cells
+    rooftop_vegetation = kwargs.get('rooftop_vegetation', False)
+    if not rooftop_vegetation:
+        veg_grid = land_cover_veg_grid.copy()
+        veg_grid[building_height_grid > 0] = ''
+        xml_template = xml_template.replace("$ID_plants1D$", envimet_matrix_to_string(veg_grid))
+    else:
+        xml_template = xml_template.replace("$ID_plants1D$", envimet_matrix_to_string(land_cover_veg_grid))
 
     # Generate and add 3D plant data
     tree_content = ""
+    # building_height_grid and canopy_height_grid are both SOUTH_UP here.
     for i in range(grids_I):
         for j in range(grids_J):
             canopy_height = int(canopy_height_grid[j, i] + 0.5)
             # Only add trees where there are no buildings
-            if canopy_height_grid[j, i] > 0 and np.flipud(building_height_grid)[j, i]==0:
+            if canopy_height_grid[j, i] > 0 and building_height_grid[j, i]==0:
                 plantid = f'H{canopy_height:02d}W01'
                 tree_ij = f"""  <3Dplants>
      <rootcell_i> {i+1} </rootcell_i>
@@ -458,10 +515,10 @@ def create_xml_content(building_height_grid, building_id_grid, land_cover_veg_gr
 
     # Add remaining data
     xml_template = xml_template.replace("$3Dplants$", tree_content)
-    xml_template = xml_template.replace("$ID_soilprofile$", array_to_string(land_cover_mat_grid))
+    xml_template = xml_template.replace("$ID_soilprofile$", envimet_matrix_to_string(land_cover_mat_grid))
     dem_grid = process_grid(building_nr_grid, dem_grid)
     xml_template = xml_template.replace("$DEMReference$", '0')
-    xml_template = xml_template.replace("$terrainheight$", array_to_string_int(dem_grid))
+    xml_template = xml_template.replace("$terrainheight$", envimet_matrix_to_string_int(dem_grid))
     xml_template = xml_template.replace("$ID_sources$", array_to_string_with_value(land_cover_mat_grid, ''))
 
     return xml_template
@@ -495,7 +552,15 @@ def export_inx(city: VoxCity, output_directory: str, file_basename: str = 'voxci
         output_directory (str): Directory to save output
         file_basename (str): Base filename (without extension)
         land_cover_source (str | None): Optional override for land cover source; defaults to city.extras
-        **kwargs: Additional keyword arguments passed to create_xml_content()
+        **kwargs: Additional keyword arguments:
+            - envimet_mapping (dict): Custom mapping from land cover class indices
+              (1-based) to ENVI-met IDs. Each value is a dict with optional 'veg'
+              (simple plant ID) and/or 'mat' (soil profile ID) keys.
+              Tree vegetation (key 5 'veg') is ignored.
+              Example: ``{2: {'veg': '0200H1'}, 12: {'mat': '0200AR'}}``
+            - rooftop_vegetation (bool): If True, keep 1D vegetation (grass, shrubs)
+              on building cells (e.g. green roofs). Default False (remove them).
+            - Other kwargs are passed to create_xml_content().
             
     Notes:
         - Creates output directory if it doesn't exist
@@ -508,6 +573,9 @@ def export_inx(city: VoxCity, output_directory: str, file_basename: str = 'voxci
     rectangle_vertices = city.extras.get("rectangle_vertices") or [(0.0, 0.0)] * 4
     lc_source = land_cover_source or city.extras.get("land_cover_source", "Standard")
 
+    # Extract mapping overrides from kwargs
+    envimet_mapping = kwargs.pop('envimet_mapping', None)
+
     # Prepare grids
     building_height_grid_inx, building_id_grid, land_cover_veg_grid_inx, land_cover_mat_grid_inx, canopy_height_grid_inx, dem_grid_inx = prepare_grids(
         city.buildings.heights.copy(),
@@ -516,7 +584,8 @@ def export_inx(city: VoxCity, output_directory: str, file_basename: str = 'voxci
         city.land_cover.classes.copy(),
         city.dem.elevation.copy(),
         meshsize,
-        lc_source)    
+        lc_source,
+        envimet_mapping=envimet_mapping)    
 
     # Create XML content
     xml_content = create_xml_content(building_height_grid_inx, building_id_grid, land_cover_veg_grid_inx, land_cover_mat_grid_inx, canopy_height_grid_inx, dem_grid_inx, meshsize, rectangle_vertices, **kwargs)
@@ -554,6 +623,7 @@ def generate_edb_file(**kwargs):
             - lad (float): Leaf area density in m²/m³ (default 1.0)
             - trunk_height_ratio (float): Ratio of trunk height to total height
               (default 11.76/19.98)
+            - output_dir (str): Directory to save the EDB file (default: current directory)
               
     Notes:
         - Generates plants for heights from 1-50m
@@ -570,6 +640,8 @@ def generate_edb_file(**kwargs):
     trunk_height_ratio = kwargs.get("trunk_height_ratio")
     if trunk_height_ratio is None:
         trunk_height_ratio = 11.76 / 19.98
+
+    output_dir = kwargs.get("output_dir", ".")
 
     # Create header with current timestamp
     header = f'''<ENVI-MET_Datafile>
@@ -669,7 +741,9 @@ def generate_edb_file(**kwargs):
 
     content = header + ''.join(plant3d_objects) + footer
     
-    with open('projectdatabase.edb', 'w') as f:
+    os.makedirs(output_dir, exist_ok=True)
+    output_path = os.path.join(output_dir, 'projectdatabase.edb')
+    with open(output_path, 'w') as f:
         f.write(content)
 
 def generate_lad_profile(height, trunk_height_ratio, lad = '1.00000'):

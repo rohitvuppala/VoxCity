@@ -1,12 +1,17 @@
 from unittest.mock import patch, MagicMock
 
+import requests
+
 from voxcity.downloader import utils
 
 
 def test_download_file(tmp_path):
     mock_response = MagicMock()
     mock_response.status_code = 200
-    mock_response.content = b'test content'
+    mock_response.raise_for_status = MagicMock()
+    mock_response.iter_content = MagicMock(return_value=[b'test content'])
+    mock_response.__enter__ = MagicMock(return_value=mock_response)
+    mock_response.__exit__ = MagicMock(return_value=False)
 
     with patch('requests.get', return_value=mock_response):
         filepath = tmp_path / "test.txt"
@@ -15,10 +20,21 @@ def test_download_file(tmp_path):
         assert filepath.read_bytes() == b'test content'
 
 
-@patch('gdown.download')
-def test_download_file_google_drive(mock_gdown, tmp_path):
-    mock_gdown.return_value = True
-    result = utils.download_file_google_drive("test_id", str(tmp_path / "test.txt"))
-    assert result is True
-    mock_gdown.assert_called_once()
+def test_download_file_failure(tmp_path):
+    """Test download_file with failed HTTP status raises after retries."""
+    mock_response = MagicMock()
+    mock_response.raise_for_status.side_effect = requests.HTTPError("404 Not Found")
+    mock_response.__enter__ = MagicMock(return_value=mock_response)
+    mock_response.__exit__ = MagicMock(return_value=False)
+
+    with patch('requests.get', return_value=mock_response):
+        filepath = tmp_path / "test.txt"
+        import pytest
+        with pytest.raises(requests.HTTPError, match="Failed to download"):
+            utils.download_file(
+                "http://test.com/notfound", str(filepath),
+                max_retries=1, initial_delay=0.0,
+            )
+        # File should not be created on failure
+        assert not filepath.exists()
 

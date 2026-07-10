@@ -103,7 +103,10 @@ class ViewCalculator:
         elevation_min_degrees: float = -30.0,
         elevation_max_degrees: float = 30.0,
         tree_k: float = 0.5,
-        tree_lad: float = 1.0
+        tree_lad: float = 1.0,
+        workspace=None,
+        computation_mask: np.ndarray = None,
+        include_building_roofs: bool = False,
     ) -> np.ndarray:
         """
         Compute View Index map.
@@ -118,6 +121,8 @@ class ViewCalculator:
             elevation_max_degrees: Maximum viewing angle
             tree_k: Tree extinction coefficient
             tree_lad: Leaf area density for trees
+            workspace: Optional pre-allocated ViewWorkspace whose Taichi fields are
+                reused instead of allocating new ones on every call.
         
         Returns:
             2D array of view index values (nx, ny)
@@ -131,47 +136,80 @@ class ViewCalculator:
             inclusion_mode = False
         elif hit_values is None:
             raise ValueError("For custom mode, you must provide hit_values.")
-        
-        # Setup ray directions
-        self._setup_ray_directions(elevation_min_degrees, elevation_max_degrees)
-        
-        # Convert view height to voxels
+
+        # Convert view height to voxels (needed in both paths)
         view_height_voxel = int(view_point_height / self.dz)
-        
-        # Prepare output
-        vi_map = ti.field(dtype=ti.f32, shape=(self.nx, self.ny))
-        
-        # Prepare masks from voxel data
-        if voxel_data is None:
-            # Use domain's is_solid and is_tree
-            is_tree = self.domain.is_tree
-            is_solid = self.domain.is_solid
-            is_target = ti.field(dtype=ti.i32, shape=(self.nx, self.ny, self.nz))
-            is_allowed = ti.field(dtype=ti.i32, shape=(self.nx, self.ny, self.nz))
-            is_blocker = ti.field(dtype=ti.i32, shape=(self.nx, self.ny, self.nz))
-            is_walkable = ti.field(dtype=ti.i32, shape=(self.nx, self.ny, self.nz))
-            
-            # Initialize target/allowed based on mode
-            self._init_target_masks_from_domain(
-                is_tree, is_solid, is_target, is_allowed, is_blocker, is_walkable,
-                inclusion_mode, mode == 'green'
-            )
+
+        if workspace is not None:
+            # ── Workspace path: reuse pre-allocated Taichi fields ────────────
+            self._ray_dirs = workspace.ray_dirs
+            self._n_ray_dirs = workspace.n_ray_dirs
+            vi_map = workspace.vi_map
+            workspace.set_mask(computation_mask)
+            mask_f = workspace.mask_field
+
+            if voxel_data is None:
+                is_tree    = self.domain.is_tree
+                is_solid   = self.domain.is_solid
+                is_target  = workspace.is_target
+                is_allowed = workspace.is_allowed
+                is_blocker = workspace.is_blocker
+                is_walkable = workspace.is_walkable
+
+                self._init_target_masks_from_domain(
+                    is_tree, is_solid, is_target, is_allowed, is_blocker, is_walkable,
+                    inclusion_mode, mode == 'green'
+                )
+            else:
+                workspace.validate_voxel_data(voxel_data)
+                is_tree    = workspace.is_tree
+                is_solid   = workspace.is_solid
+                is_target  = workspace.is_target
+                is_allowed = workspace.is_allowed
+                is_blocker = workspace.is_blocker
+                is_walkable = workspace.is_walkable
+
+                hit_values_arr = np.array(hit_values, dtype=np.int32)
+                self._setup_masks_from_voxel_data(
+                    voxel_data, hit_values_arr, inclusion_mode, include_building_roofs,
+                    is_tree, is_solid, is_target, is_allowed, is_blocker, is_walkable
+                )
         else:
-            # Create masks from voxel_data
-            is_tree = ti.field(dtype=ti.i32, shape=(self.nx, self.ny, self.nz))
-            is_solid = ti.field(dtype=ti.i32, shape=(self.nx, self.ny, self.nz))
-            is_target = ti.field(dtype=ti.i32, shape=(self.nx, self.ny, self.nz))
-            is_allowed = ti.field(dtype=ti.i32, shape=(self.nx, self.ny, self.nz))
-            is_blocker = ti.field(dtype=ti.i32, shape=(self.nx, self.ny, self.nz))
-            is_walkable = ti.field(dtype=ti.i32, shape=(self.nx, self.ny, self.nz))
-            
-            # Convert hit_values to array for kernel
-            hit_values_arr = np.array(hit_values, dtype=np.int32)
-            
-            self._setup_masks_from_voxel_data(
-                voxel_data, hit_values_arr, inclusion_mode,
-                is_tree, is_solid, is_target, is_allowed, is_blocker, is_walkable
-            )
+            # ── Per-call allocation path (original behaviour) ─────────────
+            self._setup_ray_directions(elevation_min_degrees, elevation_max_degrees)
+
+            vi_map = ti.field(dtype=ti.f32, shape=(self.nx, self.ny))
+            mask_f = ti.field(dtype=ti.i8, shape=(self.nx, self.ny))
+            if computation_mask is not None:
+                mask_f.from_numpy(np.asarray(computation_mask, dtype=np.int8))
+            else:
+                mask_f.fill(1)
+
+            if voxel_data is None:
+                is_tree    = self.domain.is_tree
+                is_solid   = self.domain.is_solid
+                is_target  = ti.field(dtype=ti.i32, shape=(self.nx, self.ny, self.nz))
+                is_allowed = ti.field(dtype=ti.i32, shape=(self.nx, self.ny, self.nz))
+                is_blocker = ti.field(dtype=ti.i32, shape=(self.nx, self.ny, self.nz))
+                is_walkable = ti.field(dtype=ti.i32, shape=(self.nx, self.ny, self.nz))
+
+                self._init_target_masks_from_domain(
+                    is_tree, is_solid, is_target, is_allowed, is_blocker, is_walkable,
+                    inclusion_mode, mode == 'green'
+                )
+            else:
+                is_tree    = ti.field(dtype=ti.i32, shape=(self.nx, self.ny, self.nz))
+                is_solid   = ti.field(dtype=ti.i32, shape=(self.nx, self.ny, self.nz))
+                is_target  = ti.field(dtype=ti.i32, shape=(self.nx, self.ny, self.nz))
+                is_allowed = ti.field(dtype=ti.i32, shape=(self.nx, self.ny, self.nz))
+                is_blocker = ti.field(dtype=ti.i32, shape=(self.nx, self.ny, self.nz))
+                is_walkable = ti.field(dtype=ti.i32, shape=(self.nx, self.ny, self.nz))
+
+                hit_values_arr = np.array(hit_values, dtype=np.int32)
+                self._setup_masks_from_voxel_data(
+                    voxel_data, hit_values_arr, inclusion_mode, include_building_roofs,
+                    is_tree, is_solid, is_target, is_allowed, is_blocker, is_walkable
+                )
         
         # Compute transmissivity per voxel for trees
         tree_att = float(math.exp(-tree_k * tree_lad * self.dz))
@@ -180,12 +218,12 @@ class ViewCalculator:
         self._compute_vi_map_kernel(
             vi_map, view_height_voxel,
             is_tree, is_solid, is_target, is_allowed, is_blocker, is_walkable,
-            inclusion_mode, tree_att
+            mask_f,
+            inclusion_mode, tree_att,
+            int(include_building_roofs)
         )
-        
-        # Flip Y-axis to match VoxCity coordinate system
-        result = np.flipud(vi_map.to_numpy())
-        return result
+
+        return vi_map.to_numpy()
     
     @ti.kernel
     def _init_target_masks_from_domain(
@@ -224,6 +262,7 @@ class ViewCalculator:
         voxel_data: np.ndarray,
         hit_values: np.ndarray,
         inclusion_mode: bool,
+        include_roofs: bool,
         is_tree: ti.template(),
         is_solid: ti.template(),
         is_target: ti.template(),
@@ -234,7 +273,7 @@ class ViewCalculator:
         """Setup masks from voxel data array."""
         n_hits = len(hit_values)
         self._setup_masks_kernel(
-            voxel_data, hit_values, n_hits, inclusion_mode,
+            voxel_data, hit_values, n_hits, int(inclusion_mode), int(include_roofs),
             is_tree, is_solid, is_target, is_allowed, is_blocker, is_walkable
         )
     
@@ -245,6 +284,7 @@ class ViewCalculator:
         hit_values: ti.types.ndarray(),
         n_hits: ti.i32,
         inclusion_mode: ti.i32,
+        include_roofs: ti.i32,
         is_tree: ti.template(),
         is_solid: ti.template(),
         is_target: ti.template(),
@@ -279,8 +319,11 @@ class ViewCalculator:
             walkable = 1
             if val == 7 or val == 8 or val == 9:  # Water
                 walkable = 0
-            elif val < 0:  # Ground, trees, buildings, landmarks, etc.
-                walkable = 0
+            elif val < 0:
+                if include_roofs == 1 and val == -3:
+                    walkable = 1
+                else:
+                    walkable = 0
             is_walkable[i, j, k] = walkable
             
             # Set up allowed and blocker based on mode
@@ -306,60 +349,70 @@ class ViewCalculator:
         is_allowed: ti.template(),
         is_blocker: ti.template(),
         is_walkable: ti.template(),
+        mask_f: ti.template(),
         inclusion_mode: ti.i32,
-        tree_att: ti.f32
+        tree_att: ti.f32,
+        include_roofs: ti.i32
     ):
         """Compute View Index map using GPU parallel processing."""
         for x, y in vi_map:
-            # Find observer position (first non-solid cell above ground)
-            # Allow being inside tree canopy
-            observer_z = -1
-            surface_walkable = 0
-            for z in range(1, self.nz):
-                # Current cell is not solid (but can be inside tree)
-                current_not_solid = 1 if is_solid[x, y, z] == 0 else 0
-                # Below cell has something (ground, building, or tree)
-                below_has_something = is_solid[x, y, z-1] + is_tree[x, y, z-1]
-                
-                if current_not_solid == 1 and below_has_something > 0:
-                    # Found ground level - check if walkable
-                    surface_walkable = is_walkable[x, y, z-1]
-                    observer_z = z + view_height_voxel
-                    break
-            
-            # Mark as invalid if no observer position found or surface not walkable
-            # (water, building tops, etc. are not walkable)
-            if observer_z < 0 or observer_z >= self.nz or surface_walkable == 0:
+            if mask_f[x, y] == 0:
                 vi_map[x, y] = ti.cast(float('nan'), ti.f32)
-                continue
-            
-            # Trace rays and count visibility
-            visibility_sum = 0.0
-            valid_rays = 0
-            
-            for r in range(self._n_ray_dirs):
-                ray_dir = self._ray_dirs[r]
-                
-                # Trace ray through voxels
-                hit, trans = self._trace_ray_vi(
-                    x, y, observer_z, ray_dir,
-                    is_tree, is_solid, is_target, is_allowed, is_blocker,
-                    inclusion_mode, tree_att
-                )
-                
-                if inclusion_mode == 1:
-                    if hit == 1:
-                        visibility_sum += 1.0
-                else:
-                    if hit == 0:
-                        visibility_sum += trans
-                
-                valid_rays += 1
-            
-            if valid_rays > 0:
-                vi_map[x, y] = visibility_sum / valid_rays
             else:
-                vi_map[x, y] = 0.0
+                observer_z = -1
+                surface_walkable = 0
+
+                if include_roofs == 1:
+                    # Topmost walkable surface: scan top-to-bottom, skip
+                    # non-walkable (water etc.), keep going on invalid.
+                    for z_rev in range(self.nz - 1):
+                        z = self.nz - 1 - z_rev  # nz-1 down to 1
+                        if z < 1:
+                            break
+                        curr_air = 1 if is_solid[x, y, z] == 0 else 0
+                        below_solid = is_solid[x, y, z-1] + is_tree[x, y, z-1]
+                        if curr_air == 1 and below_solid > 0:
+                            if is_walkable[x, y, z-1] == 1:
+                                surface_walkable = 1
+                                observer_z = z + view_height_voxel
+                                break
+                            # else non-walkable (water etc.) — keep scanning
+                else:
+                    # First surface from bottom (original behaviour).
+                    for z in range(1, self.nz):
+                        current_not_solid = 1 if is_solid[x, y, z] == 0 else 0
+                        below_has_something = is_solid[x, y, z-1] + is_tree[x, y, z-1]
+                        if current_not_solid == 1 and below_has_something > 0:
+                            surface_walkable = is_walkable[x, y, z-1]
+                            observer_z = z + view_height_voxel
+                            break
+
+                if observer_z < 0 or observer_z >= self.nz or surface_walkable == 0:
+                    vi_map[x, y] = ti.cast(float('nan'), ti.f32)
+                    continue
+
+                visibility_sum = 0.0
+                valid_rays = 0
+
+                for r in range(self._n_ray_dirs):
+                    ray_dir = self._ray_dirs[r]
+                    hit, trans = self._trace_ray_vi(
+                        x, y, observer_z, ray_dir,
+                        is_tree, is_solid, is_target, is_allowed, is_blocker,
+                        inclusion_mode, tree_att
+                    )
+                    if inclusion_mode == 1:
+                        if hit == 1:
+                            visibility_sum += 1.0
+                    else:
+                        if hit == 0:
+                            visibility_sum += trans
+                    valid_rays += 1
+
+                if valid_rays > 0:
+                    vi_map[x, y] = visibility_sum / valid_rays
+                else:
+                    vi_map[x, y] = 0.0
     
     @ti.func
     def _trace_ray_vi(
@@ -532,7 +585,8 @@ class SurfaceViewFactorCalculator:
         n_azimuth: int = 120,
         n_elevation: int = 20,
         ray_sampling: str = "grid",
-        n_rays: int = None
+        n_rays: int = None,
+        precompute_directions: bool = True,
     ):
         """
         Initialize Surface View Factor Calculator.
@@ -543,6 +597,7 @@ class SurfaceViewFactorCalculator:
             n_elevation: Number of elevation divisions
             ray_sampling: 'grid' or 'fibonacci'
             n_rays: Total rays for fibonacci sampling
+            precompute_directions: If True, allocate hemisphere direction fields during initialization
         """
         self.domain = domain
         self.nx = domain.nx
@@ -561,7 +616,8 @@ class SurfaceViewFactorCalculator:
         # Pre-computed hemisphere directions (upper hemisphere only for surfaces)
         self._hemisphere_dirs = None
         self._n_hemisphere_dirs = 0
-        self._setup_hemisphere_directions()
+        if precompute_directions:
+            self._setup_hemisphere_directions()
     
     def _setup_hemisphere_directions(self):
         """Setup hemisphere ray directions for surface view factor."""
@@ -587,7 +643,10 @@ class SurfaceViewFactorCalculator:
         inclusion_mode: bool = False,
         tree_k: float = 0.6,
         tree_lad: float = 1.0,
-        boundary_epsilon: float = None
+        boundary_epsilon: float = None,
+        workspace=None,
+        building_ids: np.ndarray = None,
+        self_occlusion_guard: bool = False,
     ) -> np.ndarray:
         """
         Compute view factors for building surface faces.
@@ -601,6 +660,8 @@ class SurfaceViewFactorCalculator:
             tree_k: Tree extinction coefficient
             tree_lad: Leaf area density
             boundary_epsilon: Epsilon for boundary detection
+            workspace: Optional pre-allocated SurfaceViewWorkspace whose Taichi fields are
+                reused instead of allocating new ones on every call.
         
         Returns:
             1D array of view factor values for each face
@@ -616,46 +677,88 @@ class SurfaceViewFactorCalculator:
             [self.nx * self.meshsize, self.ny * self.meshsize, self.nz * self.meshsize]
         ], dtype=np.float32)
         
-        # Prepare Taichi fields
-        face_centers_ti = ti.Vector.field(3, dtype=ti.f32, shape=(n_faces,))
-        face_normals_ti = ti.Vector.field(3, dtype=ti.f32, shape=(n_faces,))
-        face_vf_values = ti.field(dtype=ti.f32, shape=(n_faces,))
-        
-        face_centers_ti.from_numpy(face_centers.astype(np.float32))
-        face_normals_ti.from_numpy(face_normals.astype(np.float32))
-        
-        # Prepare masks
-        if voxel_data is not None:
-            is_tree = ti.field(dtype=ti.i32, shape=(self.nx, self.ny, self.nz))
-            is_solid = ti.field(dtype=ti.i32, shape=(self.nx, self.ny, self.nz))
-            is_target = ti.field(dtype=ti.i32, shape=(self.nx, self.ny, self.nz))
-            is_opaque = ti.field(dtype=ti.i32, shape=(self.nx, self.ny, self.nz))
-            
+        use_workspace = workspace is not None and voxel_data is not None
+
+        if use_workspace:
+            workspace.validate_voxel_data(voxel_data)
+            workspace.set_faces(face_centers, face_normals)
+
+            self._hemisphere_dirs = workspace.hemisphere_dirs
+            self._n_hemisphere_dirs = workspace.n_hemisphere_dirs
+            face_centers_ti = workspace.face_centers
+            face_normals_ti = workspace.face_normals
+            face_vf_values = workspace.face_vf_values
+            is_tree = workspace.is_tree
+            is_solid = workspace.is_solid
+            is_target = workspace.is_target
+            is_opaque = workspace.is_opaque
+
             target_values_arr = np.array(target_values, dtype=np.int32)
             self._setup_surface_masks(
                 voxel_data, target_values_arr, len(target_values_arr), inclusion_mode,
                 is_tree, is_solid, is_target, is_opaque
             )
         else:
-            is_tree = self.domain.is_tree
-            is_solid = self.domain.is_solid
-            is_target = ti.field(dtype=ti.i32, shape=(self.nx, self.ny, self.nz))
-            is_opaque = ti.field(dtype=ti.i32, shape=(self.nx, self.ny, self.nz))
+            if self._hemisphere_dirs is None:
+                self._setup_hemisphere_directions()
+
+            # Prepare Taichi fields
+            face_centers_ti = ti.Vector.field(3, dtype=ti.f32, shape=(n_faces,))
+            face_normals_ti = ti.Vector.field(3, dtype=ti.f32, shape=(n_faces,))
+            face_vf_values = ti.field(dtype=ti.f32, shape=(n_faces,))
+            
+            face_centers_ti.from_numpy(face_centers.astype(np.float32))
+            face_normals_ti.from_numpy(face_normals.astype(np.float32))
+            
+            # Prepare masks
+            if voxel_data is not None:
+                is_tree = ti.field(dtype=ti.i32, shape=(self.nx, self.ny, self.nz))
+                is_solid = ti.field(dtype=ti.i32, shape=(self.nx, self.ny, self.nz))
+                is_target = ti.field(dtype=ti.i32, shape=(self.nx, self.ny, self.nz))
+                is_opaque = ti.field(dtype=ti.i32, shape=(self.nx, self.ny, self.nz))
+                
+                target_values_arr = np.array(target_values, dtype=np.int32)
+                self._setup_surface_masks(
+                    voxel_data, target_values_arr, len(target_values_arr), inclusion_mode,
+                    is_tree, is_solid, is_target, is_opaque
+                )
+            else:
+                is_tree = self.domain.is_tree
+                is_solid = self.domain.is_solid
+                is_target = ti.field(dtype=ti.i32, shape=(self.nx, self.ny, self.nz))
+                is_opaque = ti.field(dtype=ti.i32, shape=(self.nx, self.ny, self.nz))
         
         # Tree attenuation
         tree_att = float(math.exp(-tree_k * tree_lad * self.meshsize))
         att_cutoff = 0.01
         trees_are_targets = (-2 in target_values) and inclusion_mode
         
+        # Reuse the workspace's pre-allocated building-id field when running the
+        # cached path (the optimizer calls this once per candidate, so a fresh
+        # ti.field per call would leak GPU memory). Only the one-shot path
+        # allocates here.
+        if use_workspace:
+            building_ids_ti = workspace.building_ids
+        else:
+            building_ids_ti = ti.field(dtype=ti.i32, shape=(self.nx, self.ny))
+        guard_on = 1 if (self_occlusion_guard and building_ids is not None) else 0
+        if guard_on:
+            building_ids_ti.from_numpy(np.ascontiguousarray(building_ids, dtype=np.int32))
+        else:
+            building_ids_ti.fill(0)
+
         # Run GPU computation
         self._compute_surface_vf_kernel(
             face_centers_ti, face_normals_ti, face_vf_values,
             is_tree, is_solid, is_target, is_opaque,
             tree_att, att_cutoff, inclusion_mode, int(trees_are_targets),
-            grid_bounds_real, boundary_epsilon
+            grid_bounds_real, boundary_epsilon,
+            building_ids_ti, guard_on,
         )
         
-        return face_vf_values.to_numpy()
+        # Workspace fields may be allocated to a larger capacity than the
+        # current face count; slice back to the actual faces.
+        return face_vf_values.to_numpy()[:n_faces]
     
     @ti.kernel
     def _setup_surface_masks(
@@ -716,7 +819,9 @@ class SurfaceViewFactorCalculator:
         inclusion_mode: ti.i32,
         trees_are_targets: ti.i32,
         grid_bounds: ti.types.ndarray(),
-        boundary_epsilon: ti.f32
+        boundary_epsilon: ti.f32,
+        building_ids: ti.template(),
+        self_guard: ti.i32,
     ):
         """Compute surface view factors using GPU parallel processing."""
         for f in face_vf_values:
@@ -743,7 +848,15 @@ class SurfaceViewFactorCalculator:
                 ox = center[0] / meshsize + n[0] * 0.51
                 oy = center[1] / meshsize + n[1] * 0.51
                 oz = center[2] / meshsize + n[2] * 0.51
-                
+
+                # Source building id = footprint id of the solid voxel just INSIDE the
+                # face (opposite the outward normal offset used for the ray origin).
+                self_bi = ti.cast(ti.floor(center[0] / meshsize - n[0] * 0.5), ti.i32)
+                self_bj = ti.cast(ti.floor(center[1] / meshsize - n[1] * 0.5), ti.i32)
+                self_building_id = 0
+                if self_bi >= 0 and self_bi < self.nx and self_bj >= 0 and self_bj < self.ny:
+                    self_building_id = building_ids[self_bi, self_bj]
+
                 vis_sum = 0.0
                 valid_count = 0
                 
@@ -764,7 +877,8 @@ class SurfaceViewFactorCalculator:
                         contrib = self._trace_surface_ray(
                             ox, oy, oz, world_dir,
                             is_tree, is_solid, is_target, is_opaque,
-                            tree_att, att_cutoff, inclusion_mode, trees_are_targets
+                            tree_att, att_cutoff, inclusion_mode, trees_are_targets,
+                            building_ids, self_building_id, self_guard,
                         )
                         vis_sum += contrib
                         valid_count += 1
@@ -817,7 +931,10 @@ class SurfaceViewFactorCalculator:
         tree_att: ti.f32,
         att_cutoff: ti.f32,
         inclusion_mode: ti.i32,
-        trees_are_targets: ti.i32
+        trees_are_targets: ti.i32,
+        building_ids: ti.template(),
+        self_building_id: ti.i32,
+        self_guard: ti.i32,
     ) -> ti.f32:
         """Trace ray from surface for view factor calculation."""
         T = 1.0
@@ -877,9 +994,18 @@ class SurfaceViewFactorCalculator:
                             result = 1.0 - T
                             done = 1
                     elif inclusion_mode == 1 and is_target[i, j, k] == 1:
-                        # Hit target in inclusion mode
-                        result = 1.0
-                        done = 1
+                        # Hit target in inclusion mode. Skip it when the self-occlusion
+                        # guard is on AND the hit voxel belongs to this face's own
+                        # building (its 2-D footprint id matches). Such a hit is a voxel
+                        # zig-zag self view; the target is non-opaque so the loop steps
+                        # past it. Cross-building hits (different id) and unguarded runs
+                        # still count.
+                        if self_guard == 1 and self_building_id != 0 and \
+                                building_ids[i, j] == self_building_id:
+                            pass
+                        else:
+                            result = 1.0
+                            done = 1
                     
                     if done == 0:
                         # Step to next voxel

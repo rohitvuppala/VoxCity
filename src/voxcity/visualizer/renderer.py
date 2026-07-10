@@ -2,8 +2,13 @@ from __future__ import annotations
 
 import os
 import numpy as np
-import trimesh
-import matplotlib.cm as cm
+try:
+    import trimesh
+    _HAS_TRIMESH = True
+except ImportError:  # optional dependency
+    trimesh = None  # type: ignore
+    _HAS_TRIMESH = False
+from matplotlib import colormaps as cm
 import matplotlib.colors as mcolors
 try:
     import plotly.graph_objects as go
@@ -14,10 +19,19 @@ from ..models import VoxCity
 from .builder import MeshBuilder
 from .palette import get_voxel_color_map
 from ..geoprocessor.mesh import create_sim_surface_mesh
+from ..errors import ConfigurationError
 try:
     import pyvista as pv
 except ImportError:  # optional dependency
     pv = None  # type: ignore
+
+
+def _require_trimesh():
+    if not _HAS_TRIMESH:
+        raise ConfigurationError(
+            "This operation requires the optional dependency 'trimesh'. "
+            "Install it via 'pip install trimesh'."
+        )
 
 
 def _rgb_tuple_to_plotly_color(rgb_tuple):
@@ -85,6 +99,12 @@ def visualize_voxcity_plotly(
     ground_vmax=None,
     sim_surface_opacity=0.95,
     ground_shaded=False,
+    # Custom colorbar titles
+    building_colorbar_title=None,
+    ground_colorbar_title=None,
+    # Building ID grid for interactive selection (per-face building IDs)
+    building_id_grid=None,
+    **kwargs,
 ):
     """
     Interactive 3D visualization using Plotly Mesh3d of voxel faces and optional overlays.
@@ -144,8 +164,10 @@ def visualize_voxcity_plotly(
         # Use edge-aligned coordinates: voxel at index i spans from i*dx to (i+1)*dx.
         # This aligns with mesh coordinate conventions where cell i is at [i*meshsize, (i+1)*meshsize].
         # We store the voxel center position, so add half a cell offset.
-        x = np.arange(nx, dtype=float) * dx + dx / 2.0
-        y = np.arange(ny, dtype=float) * dy + dy / 2.0
+        # VoxCity grids are uv layout: axis 0 is u/north, axis 1 is v/east.
+        # Render local scene coordinates as X=east (v), Y=north (u).
+        x = np.arange(ny, dtype=float) * dy + dy / 2.0
+        y = np.arange(nx, dtype=float) * dx + dx / 2.0
         z = np.arange(nz, dtype=float) * dz + dz / 2.0
 
         # Choose classes
@@ -173,27 +195,36 @@ def visualize_voxcity_plotly(
 
         def exposed_face_masks(occ, occ_any):
             p = np.pad(occ_any, ((0,1),(0,0),(0,0)), constant_values=False)
-            posx = occ & (~p[1:,:,:])
+            posu = occ & (~p[1:,:,:])
             p = np.pad(occ_any, ((1,0),(0,0),(0,0)), constant_values=False)
-            negx = occ & (~p[:-1,:,:])
+            negu = occ & (~p[:-1,:,:])
             p = np.pad(occ_any, ((0,0),(0,1),(0,0)), constant_values=False)
-            posy = occ & (~p[:,1:,:])
+            posv = occ & (~p[:,1:,:])
             p = np.pad(occ_any, ((0,0),(1,0),(0,0)), constant_values=False)
-            negy = occ & (~p[:,:-1,:])
+            negv = occ & (~p[:,:-1,:])
             p = np.pad(occ_any, ((0,0),(0,0),(0,1)), constant_values=False)
             posz = occ & (~p[:,:,1:])
             p = np.pad(occ_any, ((0,0),(0,0),(1,0)), constant_values=False)
             negz = occ & (~p[:,:,:-1])
-            return posx, negx, posy, negy, posz, negz
+            return posu, negu, posv, negv, posz, negz
 
     fig = go.Figure()
 
-    def add_faces(mask, plane, color_rgb):
+    # Prepare building ID grid for per-face tracking (if provided)
+    _bid_aligned = None
+    if building_id_grid is not None and vox is not None:
+        _bid_aligned = np.asarray(building_id_grid)
+
+    def add_faces(mask, plane, color_rgb, track_building_ids=False):
+        """Create a Plotly Mesh3d trace for faces of a single plane direction.
+        
+        When track_building_ids=True, also embeds per-triangle building IDs in trace meta.
+        """
         idx = np.argwhere(mask)
         if idx.size == 0:
             return
-        xi, yi, zi = idx[:,0], idx[:,1], idx[:,2]
-        xc = x[xi]; yc = y[yi]; zc = z[zi]
+        ui, vi, zi = idx[:,0], idx[:,1], idx[:,2]
+        xc = x[vi]; yc = y[ui]; zc = z[zi]
         x0, x1 = xc - dx/2.0, xc + dx/2.0
         y0, y1 = yc - dy/2.0, yc + dy/2.0
         z0, z1 = zc - dz/2.0, zc + dz/2.0
@@ -241,6 +272,15 @@ def visualize_voxcity_plotly(
         ly = cy + (y.max() - y.min() + dy) * 0.6
         lz = cz + (z.max() - z.min() + dz) * 1.4
 
+        trace_meta = None
+        if track_building_ids and _bid_aligned is not None:
+            # Extract building ID for each quad from (x,y) position
+            bid_per_quad = _bid_aligned[idx[:, 0], idx[:, 1]]
+            # tris is vstack([first_tris_of_all_quads, second_tris_of_all_quads])
+            # so face ordering is: quad0_tri1, quad1_tri1, ..., quad0_tri2, quad1_tri2, ...
+            bid_per_tri = np.concatenate([bid_per_quad, bid_per_quad])
+            trace_meta = dict(building_face_ids=bid_per_tri.tolist(), is_building_trace=True)
+
         fig.add_trace(
             go.Mesh3d(
                 x=V[:,0], y=V[:,1], z=V[:,2],
@@ -249,8 +289,9 @@ def visualize_voxcity_plotly(
                 opacity=float(opacity),
                 flatshading=False,
                 lighting=lighting,
-                lightposition=dict(x=lx, y=ly, z=lx),
-                name=f"{plane}"
+                lightposition=dict(x=lx, y=ly, z=lz),
+                name=f"{plane}",
+                meta=trace_meta,
             )
         )
 
@@ -260,19 +301,21 @@ def visualize_voxcity_plotly(
             if not np.any(vox == cls):
                 continue
             occ = (vox == cls)
-            p = np.pad(occluder, ((0,1),(0,0),(0,0)), constant_values=False); posx = occ & (~p[1:,:,:])
-            p = np.pad(occluder, ((1,0),(0,0),(0,0)), constant_values=False); negx = occ & (~p[:-1,:,:])
-            p = np.pad(occluder, ((0,0),(0,1),(0,0)), constant_values=False); posy = occ & (~p[:,1:,:])
-            p = np.pad(occluder, ((0,0),(1,0),(0,0)), constant_values=False); negy = occ & (~p[:,:-1,:])
+            p = np.pad(occluder, ((0,1),(0,0),(0,0)), constant_values=False); posu = occ & (~p[1:,:,:])
+            p = np.pad(occluder, ((1,0),(0,0),(0,0)), constant_values=False); negu = occ & (~p[:-1,:,:])
+            p = np.pad(occluder, ((0,0),(0,1),(0,0)), constant_values=False); posv = occ & (~p[:,1:,:])
+            p = np.pad(occluder, ((0,0),(1,0),(0,0)), constant_values=False); negv = occ & (~p[:,:-1,:])
             p = np.pad(occluder, ((0,0),(0,0),(0,1)), constant_values=False); posz = occ & (~p[:,:,1:])
             p = np.pad(occluder, ((0,0),(0,0),(1,0)), constant_values=False); negz = occ & (~p[:,:,:-1])
             color_rgb = vox_dict.get(int(cls), [128,128,128])
-            add_faces(posx, '+x', color_rgb)
-            add_faces(negx, '-x', color_rgb)
-            add_faces(posy, '+y', color_rgb)
-            add_faces(negy, '-y', color_rgb)
-            add_faces(posz, '+z', color_rgb)
-            add_faces(negz, '-z', color_rgb)
+            # Track building IDs for building class when building_id_grid is provided
+            track_bids = (int(cls) == -3 and _bid_aligned is not None)
+            add_faces(posv, '+x', color_rgb, track_building_ids=track_bids)
+            add_faces(negv, '-x', color_rgb, track_building_ids=track_bids)
+            add_faces(posu, '+y', color_rgb, track_building_ids=track_bids)
+            add_faces(negu, '-y', color_rgb, track_building_ids=track_bids)
+            add_faces(posz, '+z', color_rgb, track_building_ids=track_bids)
+            add_faces(negz, '-z', color_rgb, track_building_ids=track_bids)
 
     # Building overlay
     if building_sim_mesh is not None and getattr(building_sim_mesh, 'vertices', None) is not None:
@@ -323,7 +366,8 @@ def visualize_voxcity_plotly(
                 flatshading=False,
                 lighting=lighting_b,
                 lightposition=dict(x=lx, y=ly, z=lz),
-                name=building_value_name if facecolor is not None else 'building_mesh'
+                name=building_value_name if facecolor is not None else 'building_mesh',
+                meta=dict(sim_overlay=True),
             )
         )
 
@@ -334,7 +378,7 @@ def visualize_voxcity_plotly(
                     x=[None], y=[None], z=[None],
                     mode='markers',
                     marker=dict(size=0.1, color=[vmin_b, vmax_b], colorscale=colorscale_b, cmin=vmin_b, cmax=vmax_b,
-                                colorbar=dict(title=building_value_name, len=0.5, y=0.8), showscale=True),
+                                colorbar=dict(title=building_colorbar_title or building_value_name, len=0.5, y=0.8), showscale=True),
                     showlegend=False, hoverinfo='skip')
             )
 
@@ -350,15 +394,53 @@ def visualize_voxcity_plotly(
         except Exception:
             z_off = 1.5
         try:
-            ms = float(meshsize)
-            z_off = (z_off // ms + 1.0) * ms
+            z_off = float(meshsize) + z_off
         except Exception:
             pass
-        try:
-            dem_norm = np.asarray(ground_dem_grid, dtype=float)
-            dem_norm = dem_norm - np.nanmin(dem_norm)
-        except Exception:
-            dem_norm = ground_dem_grid
+        # When voxels are downsampled (stride > 1) the displayed voxel
+        # tops can be up to (stride-1)*meshsize higher than the original
+        # grid positions used for the DEM.  Add extra offset to prevent
+        # the sim surface from clipping into the coarser displayed voxels.
+        if stride > 1:
+            z_off += (stride - 1) * float(meshsize)
+
+        # Derive DEM from the actual voxel grid so that sim-surface z
+        # aligns exactly with the terrain voxel tops.  The raw
+        # city.dem.elevation can differ from what was used during
+        # voxelisation (e.g. smoothing under buildings), causing a
+        # heterogeneous offset.  By reading terrain heights straight
+        # from the voxel array every cell gets a consistent offset.
+        if voxel_array is not None and getattr(voxel_array, 'ndim', 0) == 3:
+            include_roofs = bool(kwargs.get('include_building_roofs', False))
+            solid = (voxel_array == -1) | (voxel_array >= 1) | (voxel_array == -3)
+            nz_g = solid.shape[2]
+            air = ~solid
+            if include_roofs:
+                # Topmost solid surface (roof for pilotis/elevated masses).
+                water_or_bad = np.isin(voxel_array, [7, 8, 9]) | (
+                    (voxel_array < 0) & (voxel_array != -3) & (voxel_array != -1))
+                valid_solid = solid & ~water_or_bad
+                k_top_grid = np.zeros(voxel_array.shape[:2], dtype=np.int32)
+                for _z in range(nz_g - 1, 0, -1):
+                    above_air = air[:, :, _z]
+                    below_valid = valid_solid[:, :, _z - 1]
+                    new_top = above_air & below_valid
+                    unset = (k_top_grid == 0) & new_top
+                    k_top_grid = np.where(unset, _z - 1, k_top_grid)
+            else:
+                # First contiguous solid run from ground (pilotis -> open floor).
+                has_air = air.any(axis=2)
+                first_air = np.argmax(air, axis=2)
+                first_air = np.where(has_air, first_air, nz_g)
+                k_top_grid = np.maximum(first_air - 1, 0)
+            # Derived DEM is already in uv layout, matching create_sim_surface_mesh.
+            dem_norm = k_top_grid.astype(float) * float(meshsize)
+        else:
+            try:
+                dem_norm = np.asarray(ground_dem_grid, dtype=float)
+                dem_norm = dem_norm - np.nanmin(dem_norm)
+            except Exception:
+                dem_norm = ground_dem_grid
 
         sim_mesh = create_sim_surface_mesh(
             ground_sim_grid,
@@ -400,7 +482,8 @@ def visualize_voxcity_plotly(
                     flatshading=False,
                     lighting=lighting,
                     lightposition=dict(x=lx, y=ly, z=lz),
-                    name='sim_surface'
+                    name='sim_surface',
+                    meta=dict(sim_overlay=True),
                 )
             )
 
@@ -410,7 +493,7 @@ def visualize_voxcity_plotly(
                     x=[None], y=[None], z=[None],
                     mode='markers',
                     marker=dict(size=0.1, color=[vmin_g, vmax_g], colorscale=colorscale_g, cmin=vmin_g, cmax=vmax_g,
-                                colorbar=dict(title='ground', len=0.5, y=0.2), showscale=True),
+                                colorbar=dict(title=ground_colorbar_title or 'ground', len=0.5, y=0.2), showscale=True),
                     showlegend=False, hoverinfo='skip')
             )
 
@@ -423,7 +506,7 @@ def visualize_voxcity_plotly(
             yaxis_title="Y (m)",
             zaxis_title="Z (m)",
             aspectmode="data",
-            camera=dict(eye=dict(x=1.6, y=1.6, z=1.0)),
+            camera=dict(eye=dict(x=-1.6, y=-1.6, z=1.0)),
         )
     )
 
@@ -742,7 +825,8 @@ class PyVistaRenderer:
         """
         if pv is None:
             raise ImportError("PyVista is required for static rendering. Install with: pip install pyvista")
-        
+        _require_trimesh()
+
         meshsize = city.voxels.meta.meshsize
         trimesh_dict = {}
         
@@ -814,18 +898,27 @@ class PyVistaRenderer:
             except Exception:
                 z_off = 1.5
             
-            # Snap to grid
             try:
-                z_off = (z_off // meshsize + 1.0) * meshsize
+                z_off = float(meshsize) + z_off
             except Exception:
                 pass
             
-            # Normalize DEM
-            try:
-                dem_norm = np.asarray(ground_dem_grid, dtype=float)
-                dem_norm = dem_norm - np.nanmin(dem_norm)
-            except Exception:
-                dem_norm = ground_dem_grid
+            # Derive DEM from the actual voxel grid (same rationale as
+            # the interactive path – see visualize_voxcity_plotly).
+            voxel_classes = getattr(city.voxels, 'classes', None)
+            if voxel_classes is not None and getattr(voxel_classes, 'ndim', 0) == 3:
+                lc_mask = (voxel_classes >= 1)
+                k_indices = np.arange(voxel_classes.shape[2])
+                masked_k = np.where(lc_mask, k_indices[None, None, :], -1)
+                k_top_grid = np.max(masked_k, axis=2)
+                k_top_grid = np.maximum(k_top_grid, 0)
+                dem_norm = k_top_grid.astype(float) * float(meshsize)
+            else:
+                try:
+                    dem_norm = np.asarray(ground_dem_grid, dtype=float)
+                    dem_norm = dem_norm - np.nanmin(dem_norm)
+                except Exception:
+                    dem_norm = ground_dem_grid
             
             # Determine color range
             sim_vals = np.asarray(ground_sim_grid, dtype=float)

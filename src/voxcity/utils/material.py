@@ -11,6 +11,13 @@ The main functionality includes:
 
 import numpy as np
 
+__all__ = [
+    "get_material_dict",
+    "get_modulo_numbers",
+    "set_building_material_by_id",
+    "set_building_material_by_gdf",
+]
+
 def get_material_dict():
     """
     Returns a dictionary mapping material names to their corresponding ID values.
@@ -103,8 +110,9 @@ def set_building_material_by_id(voxelcity_grid, building_id_grid_ori, ids, mark,
     Returns:
         numpy.ndarray: Modified voxelcity_grid with building materials and windows applied
     """
-    # Flip the building ID grid vertically to match coordinate system
-    building_id_grid = np.flipud(building_id_grid_ori.copy())
+    # Both voxelcity_grid and building_id_grid arrive in uv layout (Phase 3),
+    # so they index 1:1 — no flip.
+    building_id_grid = building_id_grid_ori
     
     # Get modulo numbers based on window_ratio for pattern generation
     x_mod, y_mod, z_mod = get_modulo_numbers(window_ratio)

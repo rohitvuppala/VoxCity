@@ -16,6 +16,9 @@ from datetime import datetime
 VOXCITY_GROUND_CODE = -1
 VOXCITY_TREE_CODE = -2
 VOXCITY_BUILDING_CODE = -3
+# Window/glass cells are the building's outer skin, not air: they must be solid
+# so the radiation domain generates (and shades) building surfaces there.
+VOXCITY_WINDOW_CODE = -16
 
 
 # =============================================================================
@@ -72,9 +75,11 @@ def convert_voxel_data_to_arrays(
     Returns:
         Tuple of (is_solid, lad) numpy arrays with same shape as voxel_data
     """
-    # Vectorized solid detection: buildings (-3), ground (-1), or positive land cover codes
+    # Vectorized solid detection: buildings (-3), windows/glass (-16), ground (-1),
+    # or positive land cover codes. Windows are part of the building's solid skin.
     is_solid = (
         (voxel_data == VOXCITY_BUILDING_CODE) |
+        (voxel_data == VOXCITY_WINDOW_CODE) |
         (voxel_data == VOXCITY_GROUND_CODE) |
         (voxel_data > 0)
     ).astype(np.int32)
@@ -170,7 +175,8 @@ def compute_ground_k_from_voxels(voxel_data: np.ndarray) -> np.ndarray:
 
 def compute_sun_direction(
     azimuth_degrees_ori: float,
-    elevation_degrees: float
+    elevation_degrees: float,
+    rotation_angle: float = 0,
 ) -> Tuple[float, float, float, float]:
     """
     Compute sun direction vector from azimuth and elevation angles.
@@ -178,13 +184,12 @@ def compute_sun_direction(
     Args:
         azimuth_degrees_ori: Solar azimuth in VoxCity convention (0=North, clockwise)
         elevation_degrees: Solar elevation in degrees above horizon
+        rotation_angle: Grid rotation angle in degrees (clockwise, from voxcity.extras)
         
     Returns:
         Tuple of (sun_dir_x, sun_dir_y, sun_dir_z, cos_zenith)
     """
-    # Convert from VoxCity convention to model coordinates
-    azimuth_degrees = 180 - azimuth_degrees_ori
-    azimuth_radians = np.deg2rad(azimuth_degrees)
+    azimuth_radians = np.deg2rad(azimuth_degrees_ori - rotation_angle)
     elevation_radians = np.deg2rad(elevation_degrees)
     
     cos_elev = np.cos(elevation_radians)
@@ -228,7 +233,7 @@ def parse_time_period(
     return start_dt, end_dt
 
 
-def filter_df_to_period(df, start_time: str, end_time: str, tz: float):
+def filter_df_to_period(df, start_time: str, end_time: str, tz: float, daily_start_hour: Optional[int] = None, daily_end_hour: Optional[int] = None):
     """
     Filter weather DataFrame to specified time period and convert to UTC.
     
@@ -237,6 +242,11 @@ def filter_df_to_period(df, start_time: str, end_time: str, tz: float):
         start_time: Start time in format 'MM-DD HH:MM:SS'
         end_time: End time in format 'MM-DD HH:MM:SS'
         tz: Timezone offset in hours
+        daily_start_hour: Optional inclusive hour-of-day lower bound (0-23) for a
+            daily window crossed with the date range. None disables the daily filter.
+        daily_end_hour: Optional inclusive hour-of-day upper bound (0-23). None
+            disables the daily filter. Supports wraparound when start > end
+            (e.g. 22-3 spans overnight).
         
     Returns:
         Tuple of (df_period_utc, df with hour_of_year column)
@@ -263,6 +273,14 @@ def filter_df_to_period(df, start_time: str, end_time: str, tz: float):
         df_period = df[(df['hour_of_year'] >= start_hour) & (df['hour_of_year'] <= end_hour)]
     else:
         df_period = df[(df['hour_of_year'] >= start_hour) | (df['hour_of_year'] <= end_hour)]
+    
+    # Optional daily hour-of-day window (crossed with the date range above).
+    if daily_start_hour is not None and daily_end_hour is not None:
+        hod = df_period.index.hour
+        if daily_start_hour <= daily_end_hour:
+            df_period = df_period[(hod >= daily_start_hour) & (hod <= daily_end_hour)]
+        else:  # wraparound, mirrors the continuous-span branch above
+            df_period = df_period[(hod >= daily_start_hour) | (hod <= daily_end_hour)]
     
     if df_period.empty:
         raise ValueError("No weather data in the specified period.")
@@ -301,6 +319,59 @@ def get_hour_range_from_period(start_time: str, end_time: str) -> Tuple[int, int
 # =============================================================================
 # EPW Data Loading
 # =============================================================================
+
+def get_timezone_offset_from_location(lon: float, lat: float) -> float:
+    """
+    Get UTC timezone offset (in hours) from longitude/latitude using timezonefinder.
+    
+    Falls back to a simple longitude-based estimate if timezonefinder is not available.
+    
+    Args:
+        lon: Longitude in degrees
+        lat: Latitude in degrees
+        
+    Returns:
+        Timezone offset in hours (e.g. 9.0 for JST, -5.0 for EST)
+    """
+    try:
+        from timezonefinder import TimezoneFinder
+        import pytz
+        tf = TimezoneFinder()
+        tz_str = tf.timezone_at(lng=lon, lat=lat)
+        if tz_str:
+            timezone = pytz.timezone(tz_str)
+            offset_seconds = timezone.utcoffset(datetime(2020, 6, 15)).total_seconds()
+            return offset_seconds / 3600.0
+    except ImportError:
+        pass
+    # Fallback: estimate from longitude (each 15° ≈ 1 hour)
+    return round(lon / 15.0)
+
+
+def generate_annual_hourly_dataframe(year: int = 2020):
+    """
+    Generate a pandas DataFrame with hourly timestamps for a full year.
+    
+    The DataFrame has a datetime index (timezone-naive) and no weather columns,
+    suitable for DSH (Direct Sun Hours) calculations that only need solar
+    position data and do not require weather/EPW data.
+    
+    Args:
+        year: The year to generate timestamps for (default: 2020, a non-leap year
+              is fine since solar geometry varies negligibly between years)
+        
+    Returns:
+        pandas DataFrame with hourly datetime index spanning the full year
+    """
+    import pandas as pd
+    times = pd.date_range(
+        start=f'{year}-01-01 00:00:00',
+        end=f'{year}-12-31 23:00:00',
+        freq='h'
+    )
+    df = pd.DataFrame(index=times)
+    return df
+
 
 def load_epw_data(
     epw_file_path: Optional[str] = None,
@@ -588,7 +659,7 @@ def apply_computation_mask_to_faces(
     Args:
         values: (N,) array of face values
         mesh_face_centers: (N, 3) array of face center coordinates
-        computation_mask: 2D boolean mask (ny, nx)
+        computation_mask: 2D boolean mask matching grid_shape
         meshsize: Grid cell size
         grid_shape: (ny_vc, nx_vc) grid dimensions
         
@@ -604,22 +675,16 @@ def apply_computation_mask_to_faces(
     grid_i = (face_y / meshsize).astype(int)
     grid_j = (face_x / meshsize).astype(int)
     
-    # Handle mask shape orientation
-    if computation_mask.shape == (ny_vc, nx_vc):
-        mask_shape = computation_mask.shape
-    elif computation_mask.T.shape == (ny_vc, nx_vc):
-        computation_mask = computation_mask.T
-        mask_shape = computation_mask.shape
-    else:
-        mask_shape = computation_mask.shape
+    if computation_mask.shape != (ny_vc, nx_vc):
+        raise ValueError(
+            "computation_mask must match grid_shape in uv layout: "
+            f"expected {(ny_vc, nx_vc)}, got {computation_mask.shape}"
+        )
     
     # Clamp indices to valid range
-    grid_i = np.clip(grid_i, 0, mask_shape[0] - 1)
-    grid_j = np.clip(grid_j, 0, mask_shape[1] - 1)
-    
-    # Flip mask to match coordinate system
-    flipped_mask = np.flipud(computation_mask)
-    outside_mask = ~flipped_mask[grid_i, grid_j]
+    grid_i = np.clip(grid_i, 0, ny_vc - 1)
+    grid_j = np.clip(grid_j, 0, nx_vc - 1)
+    outside_mask = ~computation_mask[grid_i, grid_j]
     
     # Set values outside mask to NaN
     result = values.copy()

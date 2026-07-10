@@ -1,4 +1,5 @@
 import os
+import warnings
 import numpy as np
 
 from ..models import PipelineConfig
@@ -25,6 +26,7 @@ from ..geoprocessor.raster import (
 )
 from ..utils.lc import get_land_cover_classes
 from ..geoprocessor.io import get_gdf_from_gpkg
+from ..geoprocessor.utils import normalize_rectangle_vertices
 from ..visualizer.grids import visualize_numerical_grid
 from ..utils.logging import get_logger
 
@@ -84,6 +86,195 @@ def _center_of_rectangle(rectangle_vertices):
     return (sum(lons) / len(lons), sum(lats) / len(lats))
 
 
+def _compute_rotation_angle(rectangle_vertices):
+    """Return the rotation angle (degrees) of a rectangle from its vertices.
+
+    The angle is the clockwise bearing of the v0→v1 edge measured in Web
+    Mercator space.  For an axis-aligned rectangle (v0=SW, v1=NW) the edge
+    points due north and the returned angle is 0.  Angles are wrapped to
+    (-180, 180].
+    """
+    import math
+    from pyproj import Transformer
+
+    if rectangle_vertices is None or len(rectangle_vertices) < 2:
+        return 0
+
+    to_merc = Transformer.from_crs("EPSG:4326", "EPSG:3857", always_xy=True)
+    x0, y0 = to_merc.transform(rectangle_vertices[0][0], rectangle_vertices[0][1])
+    x1, y1 = to_merc.transform(rectangle_vertices[1][0], rectangle_vertices[1][1])
+    dx = x1 - x0
+    dy = y1 - y0
+
+    # atan2(east, north) gives clockwise-from-north bearing
+    angle_deg = math.degrees(math.atan2(dx, dy))
+
+    # Snap near-zero values to exactly 0 (floating-point noise)
+    if abs(angle_deg) < 1e-6:
+        return 0
+    # Wrap to (-180, 180]
+    if angle_deg > 180:
+        angle_deg -= 360
+    elif angle_deg <= -180:
+        angle_deg += 360
+    return round(angle_deg, 6)
+
+
+def _get_region_flags(rectangle_vertices):
+    """Return a dict of boolean region flags for the centre of *rectangle_vertices*.
+
+    This mirrors the logic in ``auto_select_data_sources`` so that coverage
+    checks stay in sync with auto-selection.
+    """
+    try:
+        from ..geoprocessor.utils import get_country_name
+    except Exception:
+        get_country_name = None
+
+    center_lon, center_lat = _center_of_rectangle(rectangle_vertices)
+
+    country = None
+    if get_country_name is not None:
+        try:
+            country = get_country_name(center_lon, center_lat)
+        except Exception:
+            pass
+
+    eu_countries = {
+        'Austria', 'Belgium', 'Bulgaria', 'Croatia', 'Cyprus', 'Czechia', 'Czech Republic',
+        'Denmark', 'Estonia', 'Finland', 'France', 'Germany', 'Greece', 'Hungary', 'Ireland',
+        'Italy', 'Latvia', 'Lithuania', 'Luxembourg', 'Malta', 'Netherlands', 'Poland',
+        'Portugal', 'Romania', 'Slovakia', 'Slovenia', 'Spain', 'Sweden', 'Switzerland',
+    }
+    eubucco_countries = eu_countries | {'Switzerland'}
+
+    africa_countries = {
+        'Algeria', 'Angola', 'Benin', 'Botswana', 'Burkina Faso', 'Burundi', 'Cabo Verde',
+        'Cameroon', 'Central African Republic', 'Chad', 'Comoros', 'Congo',
+        'Republic of the Congo', 'Democratic Republic of the Congo', 'Cote dIvoire',
+        "Côte d'Ivoire", 'Ivory Coast', 'Djibouti', 'Egypt', 'Equatorial Guinea', 'Eritrea',
+        'Eswatini', 'Ethiopia', 'Gabon', 'Gambia', 'Ghana', 'Guinea', 'Guinea-Bissau',
+        'Kenya', 'Lesotho', 'Liberia', 'Libya', 'Madagascar', 'Malawi', 'Mali', 'Mauritania',
+        'Mauritius', 'Morocco', 'Mozambique', 'Namibia', 'Niger', 'Nigeria', 'Rwanda',
+        'Sao Tome and Principe', 'Senegal', 'Seychelles', 'Sierra Leone', 'Somalia',
+        'South Africa', 'South Sudan', 'Sudan', 'Tanzania', 'Togo', 'Tunisia', 'Uganda',
+        'Zambia', 'Zimbabwe', 'Western Sahara',
+    }
+    south_asia_countries = {
+        'Afghanistan', 'Bangladesh', 'Bhutan', 'India', 'Maldives', 'Nepal', 'Pakistan', 'Sri Lanka',
+    }
+    se_asia_countries = {
+        'Brunei', 'Cambodia', 'Indonesia', 'Laos', 'Lao PDR', 'Malaysia', 'Myanmar',
+        'Philippines', 'Singapore', 'Thailand', 'Timor-Leste', 'Vietnam', 'Viet Nam',
+    }
+    latam_carib_countries = {
+        'Mexico', 'Belize', 'Costa Rica', 'El Salvador', 'Guatemala', 'Honduras', 'Nicaragua',
+        'Panama', 'Argentina', 'Bolivia', 'Brazil', 'Chile', 'Colombia', 'Ecuador', 'Guyana',
+        'Paraguay', 'Peru', 'Suriname', 'Uruguay', 'Venezuela', 'Antigua and Barbuda',
+        'Bahamas', 'Barbados', 'Cuba', 'Dominica', 'Dominican Republic', 'Grenada', 'Haiti',
+        'Jamaica', 'Saint Kitts and Nevis', 'Saint Lucia',
+        'Saint Vincent and the Grenadines', 'Trinidad and Tobago',
+    }
+
+    _alias = {
+        'United States of America': 'United States',
+        'Czech Republic': 'Czechia',
+        'Viet Nam': 'Vietnam',
+        'Lao PDR': 'Laos',
+        'Ivory Coast': "Côte d'Ivoire",
+    }
+    country_norm = _alias.get(country, country) if country else None
+
+    return {
+        'country': country,
+        'is_usa': (country in ('United States', 'United States of America')) or (-170 <= center_lon <= -65 and 20 <= center_lat <= 72),
+        'is_canada': (country == 'Canada'),
+        'is_australia': (country == 'Australia'),
+        'is_france': (country == 'France'),
+        'is_england': (country == 'United Kingdom'),
+        'is_netherlands': (country == 'Netherlands'),
+        'is_japan': (country == 'Japan') or (127 <= center_lon <= 146 and 24 <= center_lat <= 46),
+        'is_europe': (country in eu_countries) or (-75 <= center_lon <= 60 and 25 <= center_lat <= 85),
+        'is_eubucco': (country_norm in eubucco_countries) if country_norm else False,
+        'in_africa': (country_norm in africa_countries) if country_norm else (-25 <= center_lon <= 80 and -55 <= center_lat <= 45),
+        'in_south_asia': (country_norm in south_asia_countries) if country_norm else (50 <= center_lon <= 100 and 0 <= center_lat <= 35),
+        'in_se_asia': (country_norm in se_asia_countries) if country_norm else (90 <= center_lon <= 150 and -10 <= center_lat <= 25),
+        'in_latam_carib': (country_norm in latam_carib_countries) if country_norm else (-110 <= center_lon <= -30 and -60 <= center_lat <= 30),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Source ↔ coverage mapping
+# ---------------------------------------------------------------------------
+# Each entry maps a source name to a callable (flags_dict → bool) that
+# returns True when the source is expected to cover the target area.
+# Sources not listed here are assumed to have global coverage.
+
+_BUILDING_SOURCE_COVERAGE = {
+    'EUBUCCO v0.1': lambda f: f['is_eubucco'],
+    'Open Building 2.5D Temporal': lambda f: f['in_africa'] or f['in_south_asia'] or f['in_se_asia'] or f['in_latam_carib'],
+    'Microsoft Building Footprints': lambda f: f['is_usa'] or f['is_canada'] or f['is_australia'] or f['is_europe'],
+}
+
+_BUILDING_COMP_COVERAGE = {
+    **_BUILDING_SOURCE_COVERAGE,
+    'England 1m DSM - DTM': lambda f: f['is_england'],
+    'Netherlands 0.5m DSM - DTM': lambda f: f['is_netherlands'],
+}
+
+_LAND_COVER_COVERAGE = {
+    'Urbanwatch': lambda f: f['is_usa'],
+    'OpenEarthMapJapan': lambda f: f['is_japan'],
+}
+
+_DEM_COVERAGE = {
+    'USGS 3DEP 1m': lambda f: f['is_usa'],
+    'England 1m DTM': lambda f: f['is_england'],
+    'DEM France 1m': lambda f: f['is_france'],
+    'DEM France 5m': lambda f: f['is_france'],
+    'AUSTRALIA 5M DEM': lambda f: f['is_australia'],
+    'Netherlands 0.5m DTM': lambda f: f['is_netherlands'],
+    'GSI DEM Japan': lambda f: f['is_japan'],
+}
+
+
+def _warn_source_coverage(rectangle_vertices, building_source, building_complementary_source,
+                          land_cover_source, canopy_height_source, dem_source):
+    """Emit ``warnings.warn`` for each user-selected source whose known
+    coverage region does not include the target area."""
+    try:
+        flags = _get_region_flags(rectangle_vertices)
+    except Exception:
+        return  # best-effort; never block the pipeline
+
+    detected = flags.get('country') or 'Unknown'
+
+    checks = [
+        ('building_source', building_source, _BUILDING_SOURCE_COVERAGE),
+        ('building_complementary_source', building_complementary_source, _BUILDING_COMP_COVERAGE),
+        ('land_cover_source', land_cover_source, _LAND_COVER_COVERAGE),
+        ('dem_source', dem_source, _DEM_COVERAGE),
+        # canopy_height_source – all current options are global; skip
+    ]
+
+    for param_name, source_name, coverage_map in checks:
+        if source_name is None or source_name == 'None':
+            continue
+        checker = coverage_map.get(source_name)
+        if checker is None:
+            continue  # global or unknown – no warning
+        if not checker(flags):
+            msg = (
+                f"'{source_name}' ({param_name}) may not cover the target area "
+                f"(detected country: {detected}). "
+                f"This source has limited geographic coverage and the results "
+                f"may be empty or incomplete. "
+                f"Consider using a global source or one that covers this region."
+            )
+            warnings.warn(msg, UserWarning, stacklevel=3)
+            _logger.warning(msg)
+
+
 def auto_select_data_sources(rectangle_vertices):
     """
     Automatically choose data sources for buildings, land cover, canopy height, and DEM
@@ -100,7 +291,8 @@ def auto_select_data_sources(rectangle_vertices):
     - Land cover: USA -> 'Urbanwatch'; Japan -> 'OpenEarthMapJapan'; otherwise 'OpenStreetMap'.
       (If OSM is insufficient, consider 'ESA WorldCover' manually.)
     - Canopy height: 'High Resolution 1m Global Canopy Height Maps'.
-    - DEM: High-resolution where available (USA, England, Australia, France, Netherlands), else 'FABDEM'.
+    - DEM: High-resolution where available (USA, England, Australia, France, Netherlands, Japan), else 'FABDEM'.
+      Japan -> 'GSI DEM Japan' (bare-earth GSI DEM, auto-detected 5 m/10 m).
 
     Returns a dict with keys: building_source, building_complementary_source,
     land_cover_source, canopy_height_source, dem_source.
@@ -231,6 +423,8 @@ def auto_select_data_sources(rectangle_vertices):
         dem_source = 'DEM France 1m'
     elif is_netherlands:
         dem_source = 'Netherlands 0.5m DTM'
+    elif is_japan:
+        dem_source = 'GSI DEM Japan'
     else:
         dem_source = 'FABDEM'
 
@@ -273,11 +467,35 @@ def get_voxcity(rectangle_vertices, meshsize, building_source=None, land_cover_s
     Returns:
         VoxCity object containing the generated 3D city model
     """
-    
+    if rectangle_vertices is not None:
+        rectangle_vertices = normalize_rectangle_vertices(rectangle_vertices)
+
     # Check if building_complementary_source was provided via kwargs (for backward compatibility)
     if building_complementary_source is None and 'building_complementary_source' in kwargs:
         building_complementary_source = kwargs.pop('building_complementary_source')
     
+    # Validate that sources requiring only raster height data are not used as building_source
+    # when a complementary source is also specified (building_source needs vector footprints).
+    _RASTER_ONLY_SOURCES = {'Open Building 2.5D Temporal'}
+    if (
+        building_source in _RASTER_ONLY_SOURCES
+        and building_complementary_source is not None
+        and building_complementary_source != 'None'
+    ):
+        raise ValueError(
+            f"Invalid source combination:\n"
+            f"  building_source = '{building_source}'\n"
+            f"  building_complementary_source = '{building_complementary_source}'\n\n"
+            f"'{building_source}' provides only raster height data (no building footprint "
+            f"vector geometries). When building_complementary_source is set, the primary "
+            f"building_source must provide vector footprints.\n\n"
+            f"How to fix — swap the two sources:\n"
+            f"  building_source = '{building_complementary_source}'\n"
+            f"  building_complementary_source = '{building_source}'\n\n"
+            f"Note: '{building_source}' can still be used as the sole building_source "
+            f"(without a complementary source) — set building_complementary_source='None'."
+        )
+
     # Determine if we need to auto-select any sources
     sources_to_select = []
     if building_source is None:
@@ -319,8 +537,12 @@ def get_voxcity(rectangle_vertices, meshsize, building_source=None, land_cover_s
             else:
                 auto_sources['canopy_height_source'] = 'OpenStreetMap'
             
-            # DEM: fallback to Flat (no elevation data without GEE)
-            auto_sources['dem_source'] = 'Flat'
+            # DEM: fallback to Flat (no elevation data without GEE), except
+            # for sources that don't require Earth Engine. 'GSI DEM Japan'
+            # downloads bare-earth DEM tiles directly over HTTP from GSI, so
+            # it stays usable even when GEE is unavailable.
+            if auto_sources['dem_source'] != 'GSI DEM Japan':
+                auto_sources['dem_source'] = 'Flat'
             
             # Building complementary sources that require GEE
             ee_dependent_comp = {
@@ -376,6 +598,12 @@ def get_voxcity(rectangle_vertices, meshsize, building_source=None, land_cover_s
     except Exception:
         pass
     
+    # Warn about sources that may not cover the target area
+    _warn_source_coverage(
+        rectangle_vertices, building_source, building_complementary_source,
+        land_cover_source, canopy_height_source, dem_source,
+    )
+
     output_dir = kwargs.get("output_dir", "output")
     # Group incoming kwargs into structured options for consistency
     land_cover_keys = {
@@ -392,7 +620,7 @@ def get_voxcity(rectangle_vertices, meshsize, building_source=None, land_cover_s
         "min_canopy_height", "trunk_height_ratio", "static_tree_height",
     }
     dem_keys = {
-        "flat_dem",
+        "flat_dem", "flatten_water_dem", "water_dem_connectivity", "gsi_dem_type",
     }
     visualize_keys = {"gridvis", "mapvis"}
     io_keys = {"save_voxcity_data", "save_voxctiy_data", "save_data_path", "save_path"}
@@ -469,11 +697,14 @@ def get_voxcity(rectangle_vertices, meshsize, building_source=None, land_cover_s
             or kwargs.get("save_path")
             or io_options.get("save_data_path")
             or kwargs.get("save_data_path")
-            or f"{output_dir}/voxcity.pkl"
+            or f"{output_dir}/voxcity.h5"
         )
         save_voxcity(save_path, city)
 
-    # Attach selected sources (final resolved) to extras for downstream consumers
+    # Attach selected sources (final resolved) to extras for downstream consumers.
+    # NOTE: These are set AFTER save_voxcity, so they only exist in the in-memory
+    # object. The critical parameters (land_cover_source, trunk_height_ratio) are
+    # already stored via PipelineConfig extras before save.
     try:
         city.extras['selected_sources'] = {
             'building_source': building_source,
@@ -486,10 +717,17 @@ def get_voxcity(rectangle_vertices, meshsize, building_source=None, land_cover_s
     except Exception:
         pass
 
+    # Store rotation angle metadata (0 = axis-aligned, non-zero = rotated rectangle)
+    # Automatically compute from rectangle geometry if not explicitly provided.
+    city.extras['rotation_angle'] = _compute_rotation_angle(rectangle_vertices)
+
     return city
 
 
 def get_voxcity_CityGML(rectangle_vertices, land_cover_source, canopy_height_source, meshsize, url_citygml=None, citygml_path=None, **kwargs):
+    if rectangle_vertices is not None:
+        rectangle_vertices = normalize_rectangle_vertices(rectangle_vertices)
+
     output_dir = kwargs.get("output_dir", "output")
     os.makedirs(output_dir, exist_ok=True)
     kwargs.pop('output_dir', None)
@@ -510,17 +748,28 @@ def get_voxcity_CityGML(rectangle_vertices, land_cover_source, canopy_height_sou
 
     try:
         import geopandas as gpd  # noqa: F401
+        def _ensure_geom(g):
+            try:
+                _ = g.crs
+                return g
+            except AttributeError:
+                if 'geometry' in g.columns:
+                    return g.set_geometry('geometry')
+                raise
         if building_gdf is not None:
+            building_gdf = _ensure_geom(building_gdf)
             if building_gdf.crs is None:
                 building_gdf = building_gdf.set_crs(epsg=4326)
             elif getattr(building_gdf.crs, 'to_epsg', lambda: None)() != 4326 and building_gdf.crs != "EPSG:4326":
                 building_gdf = building_gdf.to_crs(epsg=4326)
         if terrain_gdf is not None:
+            terrain_gdf = _ensure_geom(terrain_gdf)
             if terrain_gdf.crs is None:
                 terrain_gdf = terrain_gdf.set_crs(epsg=4326)
             elif getattr(terrain_gdf.crs, 'to_epsg', lambda: None)() != 4326 and terrain_gdf.crs != "EPSG:4326":
                 terrain_gdf = terrain_gdf.to_crs(epsg=4326)
         if vegetation_gdf is not None:
+            vegetation_gdf = _ensure_geom(vegetation_gdf)
             if vegetation_gdf.crs is None:
                 vegetation_gdf = vegetation_gdf.set_crs(epsg=4326)
             elif getattr(vegetation_gdf.crs, 'to_epsg', lambda: None)() != 4326 and vegetation_gdf.crs != "EPSG:4326":
@@ -530,7 +779,7 @@ def get_voxcity_CityGML(rectangle_vertices, land_cover_source, canopy_height_sou
 
     land_cover_grid = get_land_cover_grid(rectangle_vertices, meshsize, land_cover_source, output_dir, **kwargs)
 
-    print("Creating building height grid")
+    _logger.info("Creating building height grid")
     building_complementary_source = kwargs.get("building_complementary_source")
     gdf_comp = None
     geotiff_path_comp = None
@@ -606,7 +855,7 @@ def get_voxcity_CityGML(rectangle_vertices, land_cover_source, canopy_height_sou
     if grid_vis:
         building_height_grid_nan = building_height_grid.copy()
         building_height_grid_nan[building_height_grid_nan == 0] = np.nan
-        visualize_numerical_grid(np.flipud(building_height_grid_nan), meshsize, "building height (m)", cmap='viridis', label='Value')
+        visualize_numerical_grid(building_height_grid_nan, meshsize, "building height (m)", cmap='viridis', label='Value')
 
     if canopy_height_source == "Static":
         canopy_height_grid_comp = np.zeros_like(land_cover_grid, dtype=float)
@@ -644,11 +893,11 @@ def get_voxcity_CityGML(rectangle_vertices, land_cover_source, canopy_height_sou
     if kwargs.pop('flat_dem', None):
         dem_grid = np.zeros_like(land_cover_grid)
     else:
-        print("Creating Digital Elevation Model (DEM) grid")
+        _logger.info("Creating Digital Elevation Model (DEM) grid")
         dem_grid = create_dem_grid_from_gdf_polygon(terrain_gdf, meshsize, rectangle_vertices)
         grid_vis = kwargs.get("gridvis", True)
         if grid_vis:
-            visualize_numerical_grid(np.flipud(dem_grid), meshsize, title='Digital Elevation Model', cmap='terrain', label='Elevation (m)')
+            visualize_numerical_grid(dem_grid, meshsize, title='Digital Elevation Model', cmap='terrain', label='Elevation (m)')
 
     min_canopy_height = kwargs.get("min_canopy_height")
     if min_canopy_height is not None:
@@ -657,12 +906,25 @@ def get_voxcity_CityGML(rectangle_vertices, land_cover_source, canopy_height_sou
 
     remove_perimeter_object = kwargs.get("remove_perimeter_object")
     if (remove_perimeter_object is not None) and (remove_perimeter_object > 0):
-        print("apply perimeter removal")
+        _logger.info("apply perimeter removal")
         w_peri = int(remove_perimeter_object * building_height_grid.shape[0] + 0.5)
         h_peri = int(remove_perimeter_object * building_height_grid.shape[1] + 0.5)
 
         canopy_height_grid[:w_peri, :] = canopy_height_grid[-w_peri:, :] = canopy_height_grid[:, :h_peri] = canopy_height_grid[:, -h_peri:] = 0
         canopy_bottom_height_grid[:w_peri, :] = canopy_bottom_height_grid[-w_peri:, :] = canopy_bottom_height_grid[:, :h_peri] = canopy_bottom_height_grid[:, -h_peri:] = 0
+
+        # Set land cover to "Developed space" (standard class 11) in perimeter cells.
+        # land_cover_grid uses 0-based source-specific indices; find the value that
+        # converts to standard class 11 for the current source.
+        from ..utils.lc import convert_land_cover as _cvt_lc
+        if land_cover_source == 'OpenStreetMap':
+            _developed_src_val = 10  # 10 + 1 = 11
+        else:
+            _probe = np.arange(20, dtype=land_cover_grid.dtype)
+            _converted = _cvt_lc(_probe, land_cover_source=land_cover_source)
+            _matches = np.where(_converted == 11)[0]
+            _developed_src_val = int(_matches[0]) if len(_matches) > 0 else 10
+        land_cover_grid[:w_peri, :] = land_cover_grid[-w_peri:, :] = land_cover_grid[:, :h_peri] = land_cover_grid[:, -h_peri:] = _developed_src_val
 
         ids1 = np.unique(building_id_grid[:w_peri, :][building_id_grid[:w_peri, :] > 0])
         ids2 = np.unique(building_id_grid[-w_peri:, :][building_id_grid[-w_peri:, :] > 0])
@@ -680,7 +942,7 @@ def get_voxcity_CityGML(rectangle_vertices, land_cover_source, canopy_height_sou
             building_height_grid_nan = building_height_grid.copy()
             building_height_grid_nan[building_height_grid_nan == 0] = np.nan
             visualize_numerical_grid(
-                np.flipud(building_height_grid_nan),
+                building_height_grid_nan,
                 meshsize,
                 "building height (m)",
                 cmap='viridis',
@@ -689,7 +951,7 @@ def get_voxcity_CityGML(rectangle_vertices, land_cover_source, canopy_height_sou
             canopy_height_grid_nan = canopy_height_grid.copy()
             canopy_height_grid_nan[canopy_height_grid_nan == 0] = np.nan
             visualize_numerical_grid(
-                np.flipud(canopy_height_grid_nan),
+                canopy_height_grid_nan,
                 meshsize,
                 "Tree canopy height (m)",
                 cmap='Greens',
@@ -723,7 +985,11 @@ def get_voxcity_CityGML(rectangle_vertices, land_cover_source, canopy_height_sou
         dem_grid=dem_grid,
         canopy_height_top=canopy_height_grid,
         canopy_height_bottom=locals().get("canopy_bottom_height_grid"),
-        extras={"building_gdf": building_gdf},
+        extras={
+            "building_gdf": building_gdf,
+            "land_cover_source": land_cover_source,
+            "trunk_height_ratio": kwargs.get("trunk_height_ratio"),
+        },
     )
 
     # Backwards compatible save flag: prefer correct key, fallback to legacy misspelling
@@ -732,7 +998,7 @@ def get_voxcity_CityGML(rectangle_vertices, land_cover_source, canopy_height_sou
         save_path = (
             kwargs.get("save_path")
             or kwargs.get("save_data_path")
-            or f"{output_dir}/voxcity.pkl"
+            or f"{output_dir}/voxcity.h5"
         )
         save_voxcity(save_path, city)
 

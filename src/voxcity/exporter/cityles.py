@@ -15,7 +15,11 @@ import os
 import numpy as np
 from pathlib import Path
 from ..models import VoxCity
+from ..utils.logging import get_logger
 
+_logger = get_logger(__name__)
+
+__all__ = ["CityLesExporter", "export_cityles"]
 
 # VoxCity standard land cover classes after conversion
 # Based on convert_land_cover function output (1-based indices)
@@ -294,7 +298,7 @@ def export_landuse(land_cover_grid, output_path, land_cover_source=None,
     # Build per-source index mapping
     index_to_code, class_names = _build_index_to_cityles_map(land_cover_source)
 
-    print(f"Land cover source: {land_cover_source} (raw indices)")
+    _logger.info(f"Land cover source: {land_cover_source} (raw indices)")
 
     # Resolve the CityLES code to use under tree canopy
     under_tree_code = _resolve_under_tree_code(
@@ -322,6 +326,12 @@ def export_landuse(land_cover_grid, output_path, land_cover_source=None,
                         has_building = float(building_height_grid[j, i]) > 0.0
                     if has_canopy and not has_building:
                         cityles_code = under_tree_code
+
+                # Override land use to Building (10) for cells with building height
+                if building_height_grid is not None:
+                    if float(building_height_grid[j, i]) > 0.0:
+                        cityles_code = 10
+
                 f.write(f"{cityles_code}\n")
 
                 cityles_landuse_grid[j, i] = cityles_code
@@ -332,13 +342,13 @@ def export_landuse(land_cover_grid, output_path, land_cover_source=None,
                 mapping_stats[idx][cityles_code] = mapping_stats[idx].get(cityles_code, 0) + 1
 
     # Print mapping summary
-    print("\nLand cover mapping summary (by source class):")
+    _logger.info("\nLand cover mapping summary (by source class):")
     total = ny * nx
     for idx in sorted(mapping_stats.keys()):
         class_name = class_names[idx] if 0 <= idx < len(class_names) else 'Unknown'
         for code, count in sorted(mapping_stats[idx].items()):
             percentage = (count / total) * 100
-            print(f"  {idx}: {class_name} -> CityLES {code}: {count} cells ({percentage:.1f}%)")
+            _logger.info(f"  {idx}: {class_name} -> CityLES {code}: {count} cells ({percentage:.1f}%)")
     
     return cityles_landuse_grid
 
@@ -461,11 +471,14 @@ def export_lonlat(rectangle_vertices, grid_shape, output_path):
                 f.write(f"{i_1based} {j_1based} {lon:.7f} {lat:.8f}\n")
 
 
+_TRUNK_RATIO_SENTINEL = object()   # internal sentinel – never pass this
+
+
 def export_cityles(city: VoxCity,
                    output_directory: str = "output/cityles",
                    building_material: str = 'default',
                    tree_type: str = 'default',
-                   trunk_height_ratio: float = 0.3,
+                   trunk_height_ratio: float = _TRUNK_RATIO_SENTINEL,
                    canopy_bottom_height_grid=None,
                    under_tree_class_name: str = 'Bareland',
                    under_tree_cityles_code=None,
@@ -476,32 +489,33 @@ def export_cityles(city: VoxCity,
     
     Parameters:
     -----------
-    building_height_grid : numpy.ndarray
-        2D array of building heights
-    building_id_grid : numpy.ndarray
-        2D array of building IDs
-    canopy_height_grid : numpy.ndarray
-        2D array of canopy heights
-    land_cover_grid : numpy.ndarray
-        2D array of land cover values (may be raw or VoxCity standard)
-    dem_grid : numpy.ndarray
-        2D array of elevation values
-    meshsize : float
-        Grid cell size in meters
-    land_cover_source : str
-        Source of land cover data (e.g., 'ESRI 10m Annual Land Cover', 'ESA WorldCover')
-    rectangle_vertices : list of tuples
-        List of (lon, lat) vertices defining the area
+    city : VoxCity
+        A VoxCity model instance.
     output_directory : str
-        Output directory path
+        Output directory path.
     building_material : str
-        Building material type for mapping
+        Building material type for mapping.
     tree_type : str
-        Tree type for mapping
-    trunk_height_ratio : float
-        Ratio of tree base height to total canopy height
+        Tree type for mapping.
+    trunk_height_ratio : float, optional
+        Ratio of trunk height to total canopy height.  When explicitly
+        provided, the canopy bottom height grid is *always* recomputed as
+        ``canopy_top * trunk_height_ratio``, even when the VoxCity object
+        already contains a per-cell canopy bottom grid.  When omitted the
+        existing ``city.tree_canopy.bottom`` is used if available, otherwise
+        a default ratio of 0.3 is applied.
+    canopy_bottom_height_grid : numpy.ndarray, optional
+        Explicit canopy bottom height grid.  Ignored when
+        *trunk_height_ratio* is explicitly provided.
+    under_tree_class_name : str
+        Ground land-cover class to assign under tree canopy.
+    under_tree_cityles_code : int, optional
+        Override CityLES code for under-tree class.
+    land_cover_source : str, optional
+        Source of land cover data.  Auto-detected from VoxCity extras when
+        omitted.
     **kwargs : dict
-        Additional parameters (for compatibility)
+        Additional parameters (for compatibility).
     
     Returns:
     --------
@@ -510,7 +524,7 @@ def export_cityles(city: VoxCity,
     # Create output directory
     output_path = create_cityles_directories(output_directory)
     
-    print(f"Exporting CityLES files to: {output_path}")
+    _logger.info(f"Exporting CityLES files to: {output_path}")
     # Resolve data from VoxCity
     building_height_grid = city.buildings.heights
     building_id_grid = city.buildings.ids if city.buildings.ids is not None else np.zeros_like(building_height_grid, dtype=int)
@@ -521,10 +535,26 @@ def export_cityles(city: VoxCity,
     rectangle_vertices = city.extras.get("rectangle_vertices") or [(0.0, 0.0)] * 4
     land_cover_source = land_cover_source or city.extras.get("land_cover_source", "Standard")
 
-    print(f"Land cover source: {land_cover_source}")
+    # ── Resolve canopy bottom height grid ───────────────────
+    _user_specified_ratio = trunk_height_ratio is not _TRUNK_RATIO_SENTINEL
+    if not _user_specified_ratio:
+        trunk_height_ratio = 0.3          # default value
+
+    if _user_specified_ratio:
+        # User explicitly asked for a ratio → recompute from canopy top
+        canopy_bottom_height_grid = canopy_height_grid * float(trunk_height_ratio)
+        _logger.info(f"Canopy bottom heights recomputed with trunk_height_ratio={trunk_height_ratio}")
+    elif canopy_bottom_height_grid is None:
+        # Nothing explicit – try the VoxCity model's stored bottom grid
+        if city.tree_canopy is not None and city.tree_canopy.bottom is not None:
+            canopy_bottom_height_grid = city.tree_canopy.bottom
+            _logger.info("Using canopy bottom heights from VoxCity model")
+        # else stays None → export_vmap will use trunk_height_ratio internally
+
+    _logger.info(f"Land cover source: {land_cover_source}")
     
     # Export individual files
-    print("\nExporting landuse.txt...")
+    _logger.info("\nExporting landuse.txt...")
     cityles_landuse_grid = export_landuse(
         land_cover_grid,
         output_path,
@@ -535,7 +565,7 @@ def export_cityles(city: VoxCity,
         under_tree_cityles_code=under_tree_cityles_code,
     )
 
-    print("\nExporting topog.txt...")
+    _logger.info("\nExporting topog.txt...")
     export_topog(
         building_height_grid,
         building_id_grid,
@@ -544,13 +574,13 @@ def export_cityles(city: VoxCity,
         cityles_landuse_grid=cityles_landuse_grid,
     )
     
-    print("\nExporting dem.txt...")
+    _logger.info("\nExporting dem.txt...")
     export_dem(dem_grid, output_path)
     
-    print("\nExporting vmap.txt...")
+    _logger.info("\nExporting vmap.txt...")
     export_vmap(canopy_height_grid, output_path, trunk_height_ratio, tree_type, building_height_grid=building_height_grid, canopy_bottom_height_grid=canopy_bottom_height_grid)
     
-    print("\nExporting lonlat.txt...")
+    _logger.info("\nExporting lonlat.txt...")
     export_lonlat(rectangle_vertices, building_height_grid.shape, output_path)
     
     # Create metadata file for reference
@@ -580,7 +610,7 @@ def export_cityles(city: VoxCity,
         unique_values = np.unique(land_cover_grid)
         f.write(f"Unique land cover values: {unique_values}\n")
     
-    print(f"\nCityLES export completed successfully!")
+    _logger.info(f"\nCityLES export completed successfully!")
     return str(output_path)
 
 
@@ -627,8 +657,8 @@ def ensure_converted_land_cover(land_cover_grid, land_cover_source):
         
         # Apply conversion
         converted_grid = convert_land_cover(land_cover_grid, land_cover_source)
-        print(f"Applied VoxCity land cover conversion for {land_cover_source}")
+        _logger.info(f"Applied VoxCity land cover conversion for {land_cover_source}")
         return converted_grid
     except ImportError:
-        print("Warning: Could not import VoxCity land cover utilities. Using direct mapping.")
+        _logger.warning("Warning: Could not import VoxCity land cover utilities. Using direct mapping.")
         return land_cover_grid

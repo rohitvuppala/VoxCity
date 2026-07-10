@@ -9,6 +9,7 @@ from numba import njit, prange
 from ...models import VoxCity
 from ...exporter.obj import grid_to_obj
 from ..visibility import get_sky_view_factor_map
+from ..common.coordinates import scene_points_to_uv_domain, scene_vectors_to_uv_domain
 from ..common.raytracing import trace_ray_generic
 from .kernels import compute_direct_solar_irradiance_map_binary
 
@@ -33,9 +34,15 @@ def get_direct_solar_irradiance_map(
     vmax = kwargs.get("vmax", direct_normal_irradiance)
     tree_k = kwargs.get("tree_k", 0.6)
     tree_lad = kwargs.get("tree_lad", 1.0)
+    include_building_roofs = kwargs.get("include_building_roofs", False)
 
-    azimuth_degrees = 180 - azimuth_degrees_ori
-    azimuth_radians = np.deg2rad(azimuth_degrees)
+    # Account for grid rotation
+    rotation_angle = 0
+    extras = getattr(voxcity, 'extras', None)
+    if isinstance(extras, dict):
+        rotation_angle = extras.get('rotation_angle', 0)
+
+    azimuth_radians = np.deg2rad(azimuth_degrees_ori - rotation_angle)
     elevation_radians = np.deg2rad(elevation_degrees)
     dx = np.cos(elevation_radians) * np.cos(azimuth_radians)
     dy = np.cos(elevation_radians) * np.sin(azimuth_radians)
@@ -53,13 +60,14 @@ def get_direct_solar_irradiance_map(
         tree_k,
         tree_lad,
         inclusion_mode,
+        include_building_roofs,
     )
 
     sin_elev = dz
     direct_map = transmittance_map * direct_normal_irradiance * sin_elev
 
     if show_plot:
-        cmap = plt.cm.get_cmap(colormap).copy()
+        cmap = plt.get_cmap(colormap).copy()
         cmap.set_bad(color="lightgray")
         plt.figure(figsize=(10, 8))
         plt.imshow(direct_map, origin="lower", cmap=cmap, vmin=vmin, vmax=vmax)
@@ -114,7 +122,7 @@ def get_diffuse_solar_irradiance_map(
     diffuse_map = SVF_map * diffuse_irradiance
 
     if show_plot:
-        cmap = plt.cm.get_cmap(colormap).copy()
+        cmap = plt.get_cmap(colormap).copy()
         cmap.set_bad(color="lightgray")
         plt.figure(figsize=(10, 8))
         plt.imshow(diffuse_map, origin="lower", cmap=cmap, vmin=vmin, vmax=vmax)
@@ -177,7 +185,7 @@ def get_global_solar_irradiance_map(
         colormap = kwargs.get("colormap", "magma")
         vmin = kwargs.get("vmin", 0.0)
         vmax = kwargs.get("vmax", max(float(np.nanmax(global_map)), 1.0))
-        cmap = plt.cm.get_cmap(colormap).copy()
+        cmap = plt.get_cmap(colormap).copy()
         cmap.set_bad(color="lightgray")
         plt.figure(figsize=(10, 8))
         plt.imshow(global_map, origin="lower", cmap=cmap, vmin=vmin, vmax=vmax)
@@ -556,8 +564,14 @@ def get_building_solar_irradiance(
     voxel_data = voxcity.voxels.classes
     meshsize = voxcity.voxels.meta.meshsize
 
+    # Account for grid rotation
+    rotation_angle = 0
+    extras = getattr(voxcity, 'extras', None)
+    if isinstance(extras, dict):
+        rotation_angle = extras.get('rotation_angle', 0)
+
     # Sun vector
-    az_rad = np.deg2rad(180 - azimuth_degrees)
+    az_rad = np.deg2rad(azimuth_degrees - rotation_angle)
     el_rad = np.deg2rad(elevation_degrees)
     sun_dx = np.cos(el_rad) * np.cos(az_rad)
     sun_dy = np.cos(el_rad) * np.sin(az_rad)
@@ -582,6 +596,9 @@ def get_building_solar_irradiance(
         face_normals = building_svf_mesh.face_normals
         grid_bounds_real = None
         boundary_epsilon = None
+
+    face_centers = scene_points_to_uv_domain(face_centers)
+    face_normals = scene_vectors_to_uv_domain(face_normals)
 
     if grid_bounds_real is None or boundary_epsilon is None:
         grid_shape = voxel_data.shape

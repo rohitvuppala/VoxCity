@@ -4,6 +4,8 @@
 [![License](https://img.shields.io/pypi/l/voxcity.svg)](https://pypi.org/project/voxcity/)
 [![Downloads](https://pepy.tech/badge/voxcity)](https://pepy.tech/project/voxcity)
 [![Documentation Status](https://readthedocs.org/projects/voxcity/badge/?version=latest)](https://voxcity.readthedocs.io/en/latest/?badge=latest)
+[![codecov](https://codecov.io/gh/kunifujiwara/VoxCity/graph/badge.svg)](https://codecov.io/gh/kunifujiwara/VoxCity)
+[![DOI](https://img.shields.io/badge/DOI-10.1016%2Fj.compenvurbsys.2025.102366-blue)](https://doi.org/10.1016/j.compenvurbsys.2025.102366)
 <!-- [![License: CC BY-SA 4.0](https://licensebuttons.net/l/by-sa/4.0/80x15.png)](https://creativecommons.org/licenses/by-sa/4.0/) -->
 
 <p align="center">
@@ -32,8 +34,16 @@
 
 ## Tutorial
 
-- **Google Colab (interactive notebook)**: <a href="https://colab.research.google.com/drive/1Lofd3RawKMr6QuUsamGaF48u2MN0hfrP?usp=sharing">Open tutorial in Colab</a>
-- **YouTube video (walkthrough)**: <a href="https://youtu.be/qHusvKB07qk">Watch on YouTube</a>
+### Google Colab Demos
+
+| Demo | Description | Link |
+|------|-------------|------|
+| **Basic** | Generate a voxel city model, visualize, and export | <a href="https://colab.research.google.com/drive/1Lofd3RawKMr6QuUsamGaF48u2MN0hfrP?usp=sharing">Open in Colab</a> |
+| **ENVI-met Export** | Export a VoxCity model to ENVI-met INX format | <a href="https://colab.research.google.com/drive/1Yv7hMmfEiygCbuz5gPfGmCZyVQnr-8Qn">Open in Colab</a> |
+
+### YouTube Video
+
+- **Walkthrough**: <a href="https://youtu.be/qHusvKB07qk">Watch on YouTube</a>
 
 <p align="center">
   <a href="https://youtu.be/qHusvKB07qk" title="Click to watch the VoxCity tutorial on YouTube">
@@ -300,6 +310,23 @@ The generated OBJ files can be opened and rendered in the following 3D visualiza
 <p align="center">
   <em>Example Output Exported in OBJ and Rendered in Rhino</em>
 </p>
+
+#### Importing Rhino Models (OBJ):
+
+You can import buildings authored in Rhino into a VoxCity model:
+
+```python
+from voxcity.importer import add_buildings_from_obj
+
+voxcity = add_buildings_from_obj(
+    voxcity, "design.obj",
+    anchor_lonlat=(139.7536, 35.6841),  # world (lon, lat) of the model anchor
+    anchor_elevation=12.0,              # world elevation (m) of the anchor
+    rotation=0.0, units="m",
+)
+```
+
+See [docs/rhino_obj_import.md](docs/rhino_obj_import.md) for the full Rhino export guide.
 
 #### MagicaVoxel VOX Files:
 

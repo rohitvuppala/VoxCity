@@ -17,6 +17,17 @@ from ..models import (
 from .voxelizer import Voxelizer
 
 
+def _ensure_active_geometry(gdf):
+    """Ensure *gdf* has an active geometry column."""
+    try:
+        _ = gdf.crs
+        return gdf
+    except AttributeError:
+        if 'geometry' in gdf.columns:
+            return gdf.set_geometry('geometry')
+        raise
+
+
 def update_voxcity(
     city: VoxCity,
     *,
@@ -100,8 +111,10 @@ def update_voxcity(
     tree_gdf_mode : str, default "replace"
         How to combine tree_gdf with existing canopy data. Options:
         - "replace": Replace the existing canopy grids with new ones from tree_gdf.
-        - "add": Merge the tree_gdf grids with existing canopy grids by taking
-          the maximum height at each cell (preserves existing trees).
+        - "add": Merge the tree_gdf grids with existing (or provided) canopy grids
+          by taking the maximum height at each cell (preserves existing trees).
+          When canopy_top/canopy_bottom are also provided, the tree_gdf grids
+          are merged on top of those arrays instead of the existing city canopy.
 
     land_cover_source : str, optional
         The land cover source name for proper voxelization. If not provided,
@@ -164,6 +177,7 @@ def update_voxcity(
     # --- Auto-generate building grids from GeoDataFrame if provided ---
     if building_gdf is not None and buildings is None and building_heights is None:
         # Auto-generate building grids from the GeoDataFrame
+        building_gdf = _ensure_active_geometry(building_gdf)
         from ..geoprocessor.raster import create_building_height_grid_from_gdf_polygon
         
         rectangle_vertices = city.extras.get("rectangle_vertices")
@@ -173,16 +187,24 @@ def update_voxcity(
                 "Provide building_heights, building_min_heights, and building_ids explicitly."
             )
         
+        # Retrieve complement_height so NaN/zero-height footprints are preserved
+        _selected = city.extras.get("selected_sources") or {}
+        _complement_height = _selected.get("building_complement_height")
+        if _complement_height is None:
+            _complement_height = 10
+
         building_heights, building_min_heights, building_ids, _ = (
             create_building_height_grid_from_gdf_polygon(
                 building_gdf,
                 meshsize,
                 rectangle_vertices,
+                complement_height=_complement_height,
             )
         )
 
     # --- Auto-generate canopy grids from tree GeoDataFrame if provided ---
-    if tree_gdf is not None and tree_canopy is None and canopy_top is None:
+    if tree_gdf is not None and len(tree_gdf) > 0 and tree_canopy is None:
+        tree_gdf = _ensure_active_geometry(tree_gdf)
         # Validate tree_gdf_mode
         if tree_gdf_mode not in ("replace", "add"):
             raise ValueError(
@@ -206,15 +228,15 @@ def update_voxcity(
         )
         
         if tree_gdf_mode == "add":
-            # Merge with existing canopy by taking maximum values
-            existing_top = city.tree_canopy.top
-            existing_bottom = city.tree_canopy.bottom
-            if existing_top is not None:
-                canopy_top = np.maximum(existing_top, new_canopy_top)
+            # Merge with canopy_top/canopy_bottom if provided, else existing
+            base_top = canopy_top if canopy_top is not None else city.tree_canopy.top
+            base_bottom = canopy_bottom if canopy_bottom is not None else city.tree_canopy.bottom
+            if base_top is not None:
+                canopy_top = np.maximum(base_top, new_canopy_top)
             else:
                 canopy_top = new_canopy_top
-            if existing_bottom is not None:
-                canopy_bottom = np.maximum(existing_bottom, new_canopy_bottom)
+            if base_bottom is not None:
+                canopy_bottom = np.maximum(base_bottom, new_canopy_bottom)
             else:
                 canopy_bottom = new_canopy_bottom
         else:
@@ -289,6 +311,10 @@ def update_voxcity(
             selected = city.extras.get("selected_sources", {})
             land_cover_source = selected.get("land_cover_source", "OpenStreetMap")
 
+    # --- Determine trunk height ratio ---
+    if trunk_height_ratio is None:
+        trunk_height_ratio = city.extras.get("trunk_height_ratio")
+
     # --- Build updated extras ---
     new_extras = dict(city.extras)
     if building_gdf is not None:
@@ -297,6 +323,8 @@ def update_voxcity(
         new_extras["tree_gdf"] = tree_gdf
     new_extras["canopy_top"] = final_canopy_top
     new_extras["canopy_bottom"] = final_canopy_bottom
+    new_extras["land_cover_source"] = land_cover_source
+    new_extras["trunk_height_ratio"] = trunk_height_ratio
 
     # --- Shape validation ---
     expected_shape = final_land_cover.shape

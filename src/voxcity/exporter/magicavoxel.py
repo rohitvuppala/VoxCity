@@ -24,6 +24,16 @@ from pyvox.models import Vox
 from pyvox.writer import VoxWriter
 import os
 from ..visualizer import get_voxel_color_map
+from ..utils.logging import get_logger
+from ..utils.orientation import voxels_to_magicavoxel_axes
+
+_logger = get_logger(__name__)
+
+__all__ = [
+    "MagicaVoxelExporter",
+    "export_magicavoxel_vox",
+    "export_large_voxel_model",
+]
 
 def convert_colormap_and_array(original_map, original_array):
     """
@@ -50,7 +60,7 @@ def convert_colormap_and_array(original_map, original_array):
         >>> color_map = {5: [255,0,0], 10: [0,255,0]}
         >>> array = np.array([[[5,10],[10,5]]])
         >>> new_map, new_array = convert_colormap_and_array(color_map, array)
-        >>> print(new_map)
+        >>> _logger.info(new_map)
         {0: [255,0,0], 1: [0,255,0]}
     """
     # Get all the keys and sort them
@@ -148,7 +158,7 @@ def split_array(array, max_size=255):
     Example:
         >>> array = np.ones((300, 300, 300))
         >>> for chunk, (i,j,k) in split_array(array):
-        ...     print(f"Chunk at position {i},{j},{k} has shape {chunk.shape}")
+        ...     _logger.info(f"Chunk at position {i},{j},{k} has shape {chunk.shape}")
     """
     # Calculate number of splits needed in each dimension
     x, y, z = array.shape
@@ -194,17 +204,16 @@ def numpy_to_vox(array, color_map, output_file):
             - shape: tuple of (width, height, depth) of the output model
     
     Note:
-        - Coordinates are transformed to match MagicaVoxel's coordinate system
-        - Z-axis is flipped and axes are reordered in the process
+        - VoxCity arrays are (north, east, height)
+        - pyvox dense arrays are (y=north, z=height, x=east)
+        - Height is pre-flipped because pyvox inverts dense z when creating voxels
     """
     # Create color palette and value mapping
     palette = create_custom_palette(color_map)
     value_mapping = create_mapping(color_map)
     value_mapping[0] = 0  # Ensure 0 maps to 0 (void)
 
-    # Transform array to match MagicaVoxel coordinate system
-    array_flipped = np.flip(array, axis=2)  # Flip Z axis
-    array_transposed = np.transpose(array_flipped, (1, 2, 0))  # Reorder axes
+    array_transposed = voxels_to_magicavoxel_axes(array)  # (north, height, east)
     mapped_array = np.vectorize(value_mapping.get)(array_transposed, 0)
 
     # Create and save vox file
@@ -212,7 +221,8 @@ def numpy_to_vox(array, color_map, output_file):
     vox.palette = palette
     VoxWriter(output_file, vox).write()
 
-    return value_mapping, palette, array_transposed.shape
+    model_size = (array.shape[1], array.shape[0], array.shape[2])  # (x=east, y=north, z=height)
+    return value_mapping, palette, model_size
 
 def export_large_voxel_model(array, color_map, output_prefix, max_size=255, base_filename='chunk'):
     """
@@ -254,8 +264,8 @@ def export_large_voxel_model(array, color_map, output_prefix, max_size=255, base
     for sub_array, (i, j, k) in split_array(array, max_size):
         output_file = f"{output_prefix}/{base_filename}_{i}_{j}_{k}.vox"
         value_mapping, palette, shape = numpy_to_vox(sub_array, color_map, output_file)
-        print(f"Chunk {i}_{j}_{k} saved as {output_file}")
-        print(f"Shape: {shape}")
+        _logger.info(f"Chunk {i}_{j}_{k} saved as {output_file}")
+        _logger.info(f"Shape: {shape}")
 
     return value_mapping, palette
 
@@ -302,7 +312,7 @@ def export_magicavoxel_vox(array, output_dir, base_filename='chunk', voxel_color
 
     # Export the model and print confirmation
     value_mapping, palette = export_large_voxel_model(converted_array, converted_voxel_color_map, output_dir, base_filename=base_filename)
-    print(f"\tvox files was successfully exported in {output_dir}")
+    _logger.info(f"\tvox files was successfully exported in {output_dir}")
 
 
 class MagicaVoxelExporter:

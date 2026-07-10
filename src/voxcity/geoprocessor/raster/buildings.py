@@ -1,10 +1,11 @@
 import os
+import warnings
 from typing import List, Tuple, Optional
 
 import numpy as np
 import pandas as pd
 import geopandas as gpd
-from shapely.geometry import box, mapping
+from shapely.geometry import mapping
 from shapely.errors import GEOSException
 from affine import Affine
 from rtree import index
@@ -28,7 +29,35 @@ from ...downloader.gee import (
     get_roi,
     save_geotiff_open_buildings_temporal,
 )
-from .core import calculate_grid_size, create_cell_polygon
+from .core import calculate_grid_size, create_cell_polygon, compute_grid_geometry, bbox_from_vertices
+from ...utils.logging import get_logger
+from ...utils.orientation import from_rasterio_layout
+
+_logger = get_logger(__name__)
+
+# Overlap-ratio thresholds used by _decide_auto_mode to choose the precise
+# geometry-intersection rasterization path over the faster rasterio path.
+_OVERLAP_HIGH = 0.15        # >15 % overlap → always use precise mode
+_OVERLAP_MEDIUM = 0.08      # >8 % overlap in a dense scene → use precise mode
+_DENSITY_MEDIUM = 0.15      # density threshold paired with _OVERLAP_MEDIUM
+_OVERLAP_LOW_SMALL = 0.05   # >5 % overlap in a small dataset (≤200 buildings)
+
+# Fraction of a grid cell's area that a building must cover to be assigned
+# that building's height.  Below this the cell is left as ground.
+_CELL_INTERSECTION_THRESHOLD = 0.3
+
+
+def _validate_meshsize(meshsize: float) -> None:
+    if meshsize < 0.1:
+        warnings.warn(
+            f"meshsize={meshsize} is very small (< 0.1 m). Check that you are not passing degrees.",
+            UserWarning, stacklevel=3,
+        )
+    elif meshsize > 1000:
+        warnings.warn(
+            f"meshsize={meshsize} is very large (> 1000 m). Check units.",
+            UserWarning, stacklevel=3,
+        )
 
 
 def create_building_height_grid_from_gdf_polygon(
@@ -45,32 +74,19 @@ def create_building_height_grid_from_gdf_polygon(
     Create a building height grid from GeoDataFrame data within a polygon boundary.
     Returns: (building_height_grid, building_min_height_grid, building_id_grid, filtered_buildings)
     """
-    geod = initialize_geod()
-    vertex_0, vertex_1, vertex_3 = rectangle_vertices[0], rectangle_vertices[1], rectangle_vertices[3]
+    _validate_meshsize(meshsize)
+    geom = compute_grid_geometry(rectangle_vertices, meshsize)
+    origin = geom["origin"]
+    side_1, side_2 = geom["side_1"], geom["side_2"]
+    u_vec, v_vec = geom["u_vec"], geom["v_vec"]
+    grid_size, adjusted_meshsize = geom["grid_size"], geom["adj_mesh"]
 
-    dist_side_1 = calculate_distance(geod, vertex_0[0], vertex_0[1], vertex_1[0], vertex_1[1])
-    dist_side_2 = calculate_distance(geod, vertex_0[0], vertex_0[1], vertex_3[0], vertex_3[1])
-
-    side_1 = np.array(vertex_1) - np.array(vertex_0)
-    side_2 = np.array(vertex_3) - np.array(vertex_0)
-    u_vec = normalize_to_one_meter(side_1, dist_side_1)
-    v_vec = normalize_to_one_meter(side_2, dist_side_2)
-
-    origin = np.array(rectangle_vertices[0])
-    grid_size, adjusted_meshsize = calculate_grid_size(side_1, side_2, u_vec, v_vec, meshsize)
-
-    extent = [
-        min(coord[1] for coord in rectangle_vertices),
-        max(coord[1] for coord in rectangle_vertices),
-        min(coord[0] for coord in rectangle_vertices),
-        max(coord[0] for coord in rectangle_vertices)
-    ]
-    plotting_box = box(extent[2], extent[0], extent[3], extent[1])
+    plotting_box = bbox_from_vertices(rectangle_vertices)
     filtered_gdf = gdf[gdf.geometry.intersects(plotting_box)].copy()
 
     zero_height_count = len(filtered_gdf[filtered_gdf['height'] == 0])
     nan_height_count = len(filtered_gdf[filtered_gdf['height'].isna()])
-    print(f"{zero_height_count+nan_height_count} of the total {len(filtered_gdf)} building footprint from the base data source did not have height data.")
+    _logger.info(f"{zero_height_count+nan_height_count} of the total {len(filtered_gdf)} building footprint from the base data source did not have height data.")
 
     if gdf_comp is not None:
         filtered_gdf_comp = gdf_comp[gdf_comp.geometry.intersects(plotting_box)].copy()
@@ -105,16 +121,16 @@ def create_building_height_grid_from_gdf_polygon(
                 if not getattr(g, "is_valid", True):
                     try:
                         g = g.buffer(0)
-                    except Exception:
-                        pass
+                    except (GEOSException, ValueError):
+                        _logger.debug("Could not repair invalid geometry at index %d", i)
                 geoms.append(g)
                 try:
                     areas.append(g.area)
-                except Exception:
+                except (GEOSException, AttributeError):
                     areas.append(0.0)
                 try:
                     idx_rt.insert(i, g.bounds)
-                except Exception:
+                except (GEOSException, AttributeError, ValueError):
                     pass
             with_overlap = 0
             step = max(1, n_buildings // sample_n)
@@ -128,7 +144,7 @@ def create_building_height_grid_from_gdf_polygon(
                     continue
                 try:
                     potentials = list(idx_rt.intersection(gi.bounds))
-                except Exception:
+                except (GEOSException, AttributeError):
                     potentials = []
                 overlapped = False
                 for j in potentials:
@@ -147,20 +163,21 @@ def create_building_height_grid_from_gdf_polygon(
                                 if (inter_area / ref_area) >= 0.2:
                                     overlapped = True
                                     break
-                    except Exception:
+                    except GEOSException:
                         continue
                 if overlapped:
                     with_overlap += 1
                 checked += 1
             overlap_ratio = (with_overlap / checked) if checked > 0 else 0.0
-            if overlap_ratio >= 0.15:
+            if overlap_ratio >= _OVERLAP_HIGH:
                 return True
-            if overlap_ratio >= 0.08 and density > 0.15:
+            if overlap_ratio >= _OVERLAP_MEDIUM and density > _DENSITY_MEDIUM:
                 return True
-            if n_buildings <= 200 and overlap_ratio >= 0.05:
+            if n_buildings <= 200 and overlap_ratio >= _OVERLAP_LOW_SMALL:
                 return True
             return False
         except Exception:
+            _logger.warning("Auto-mode overlap detection failed; defaulting to non-precise mode", exc_info=True)
             return False
 
     if mode_norm == "auto":
@@ -184,15 +201,14 @@ def _process_with_geometry_intersection(filtered_gdf, grid_size, adjusted_meshsi
     building_height_grid = np.zeros(grid_size)
     building_id_grid = np.zeros(grid_size)
     building_min_height_grid = np.empty(grid_size, dtype=object)
-    for i in range(grid_size[0]):
-        for j in range(grid_size[1]):
-            building_min_height_grid[i, j] = []
+    for idx_flat in range(building_min_height_grid.size):
+        building_min_height_grid.flat[idx_flat] = []
 
     building_polygons = []
     for idx_b, row in filtered_gdf.iterrows():
         polygon = row.geometry
         height = row.get('height', None)
-        if complement_height is not None and (height == 0 or height is None):
+        if complement_height is not None and (height == 0 or height is None or pd.isna(height)):
             height = complement_height
         min_height = row.get('min_height', 0)
         if pd.isna(min_height):
@@ -207,8 +223,8 @@ def _process_with_geometry_intersection(filtered_gdf, grid_size, adjusted_meshsi
                 polygon = polygon.buffer(0)
                 if not polygon.is_valid:
                     polygon = polygon.simplify(1e-8)
-            except Exception:
-                pass
+            except (GEOSException, ValueError):
+                _logger.debug("Could not repair invalid building polygon (id=%s)", feature_id)
         bounding_box = polygon.bounds
         building_polygons.append((
             polygon, bounding_box, height, min_height, is_inner, feature_id
@@ -218,7 +234,7 @@ def _process_with_geometry_intersection(filtered_gdf, grid_size, adjusted_meshsi
     for i_b, (poly, bbox, _, _, _, _) in enumerate(building_polygons):
         idx.insert(i_b, bbox)
 
-    INTERSECTION_THRESHOLD = 0.3
+    INTERSECTION_THRESHOLD = _CELL_INTERSECTION_THRESHOLD
     for i in range(grid_size[0]):
         for j in range(grid_size[1]):
             cell = create_cell_polygon(origin, i, j, adjusted_meshsize, u_vec, v_vec)
@@ -294,7 +310,8 @@ def _process_with_geometry_intersection(filtered_gdf, grid_size, adjusted_meshsi
                                     found_intersection = True
                                     all_zero_or_nan = False
                                     break
-                    except Exception:
+                    except GEOSException:
+                        _logger.debug("Skipping geometry intersection at cell (%d,%d)", i, j)
                         continue
             if found_intersection and all_zero_or_nan:
                 building_height_grid[i, j] = np.nan
@@ -303,11 +320,11 @@ def _process_with_geometry_intersection(filtered_gdf, grid_size, adjusted_meshsi
 
 
 def _process_with_rasterio(filtered_gdf, grid_size, adjusted_meshsize, origin, u_vec, v_vec, rectangle_vertices, complement_height):
-    u_step = adjusted_meshsize[0] * u_vec
-    v_step = adjusted_meshsize[1] * v_vec
-    top_left = origin + grid_size[1] * v_step
-    transform = Affine(u_step[0], -v_step[0], top_left[0],
-                       u_step[1], -v_step[1], top_left[1])
+    # Build a rasterio Affine that maps (col=u_axis, row=v_axis) → (lon, lat).
+    # Works for both axis-aligned and rotated rectangles.
+    du, dv = adjusted_meshsize[0], adjusted_meshsize[1]
+    transform = Affine(du * u_vec[0], dv * v_vec[0], float(origin[0]),
+                       du * u_vec[1], dv * v_vec[1], float(origin[1]))
 
     filtered_gdf = filtered_gdf.copy()
     if complement_height is not None:
@@ -324,7 +341,7 @@ def _process_with_rasterio(filtered_gdf, grid_size, adjusted_meshsize, origin, u
     else:
         try:
             filtered_gdf['is_inner'] = filtered_gdf['is_inner'].fillna(False).astype(bool)
-        except Exception:
+        except (ValueError, TypeError):
             filtered_gdf['is_inner'] = False
     if 'id' not in filtered_gdf.columns:
         filtered_gdf['id'] = range(len(filtered_gdf))
@@ -391,16 +408,19 @@ def _process_with_rasterio(filtered_gdf, grid_size, adjusted_meshsize, origin, u
                     dtype=np.float64
                 )
 
-    building_height_grid = np.flipud(height_raster).T
-    building_id_grid = np.flipud(id_raster).T
-    min_heights = np.flipud(min_heights_raster).T
+    building_height_grid = from_rasterio_layout(height_raster)
+    building_id_grid     = from_rasterio_layout(id_raster)
+    min_heights          = from_rasterio_layout(min_heights_raster)
 
-    for i in range(grid_size[0]):
-        for j in range(grid_size[1]):
-            if building_height_grid[i, j] > 0:
-                building_min_height_grid[i, j] = [[min_heights[i, j], building_height_grid[i, j]]]
-            else:
-                building_min_height_grid[i, j] = []
+    flat_bmh = building_min_height_grid.reshape(-1)
+    flat_height = building_height_grid.reshape(-1)
+    flat_minh = min_heights.reshape(-1)
+    for idx in range(flat_bmh.size):
+        h = flat_height[idx]
+        if h > 0:
+            flat_bmh[idx] = [[flat_minh[idx], h]]
+        else:
+            flat_bmh[idx] = []
 
     return building_height_grid, building_min_height_grid, building_id_grid, filtered_gdf
 
@@ -409,6 +429,7 @@ def create_building_height_grid_from_open_building_temporal_polygon(meshsize, re
     """
     Create a building height grid from OpenBuildings temporal data within a polygon.
     """
+    _validate_meshsize(meshsize)
     roi = get_roi(rectangle_vertices)
     os.makedirs(output_dir, exist_ok=True)
     geotiff_path = os.path.join(output_dir, "building_height.tif")
@@ -417,12 +438,14 @@ def create_building_height_grid_from_open_building_temporal_polygon(meshsize, re
     building_height_grid = create_height_grid_from_geotiff_polygon(geotiff_path, meshsize, rectangle_vertices)
 
     building_min_height_grid = np.empty(building_height_grid.shape, dtype=object)
-    for i in range(building_height_grid.shape[0]):
-        for j in range(building_height_grid.shape[1]):
-            if building_height_grid[i, j] <= 0:
-                building_min_height_grid[i, j] = []
-            else:
-                building_min_height_grid[i, j] = [[0, building_height_grid[i, j]]]
+    flat_bmh = building_min_height_grid.reshape(-1)
+    flat_height = building_height_grid.reshape(-1)
+    for idx in range(flat_bmh.size):
+        h = flat_height[idx]
+        if h > 0:
+            flat_bmh[idx] = [[0, h]]
+        else:
+            flat_bmh[idx] = []
 
     filtered_buildings = gpd.GeoDataFrame()
     building_id_grid = np.zeros_like(building_height_grid, dtype=int)

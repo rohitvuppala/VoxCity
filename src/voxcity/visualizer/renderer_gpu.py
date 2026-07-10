@@ -14,7 +14,7 @@ import math
 import numpy as np
 from typing import Optional, Tuple, Dict, Any, List
 
-import matplotlib.cm as cm
+from matplotlib import colormaps as cm
 import matplotlib.colors as mcolors
 
 from ..models import VoxCity, MeshCollection
@@ -55,14 +55,18 @@ _ti = None
 try:
     import taichi as ti
     _ti = ti
-    # Initialize Taichi immediately so decorators work
-    try:
-        ti.init(arch=ti.gpu)
-    except Exception:
-        try:
-            ti.init(arch=ti.cpu)
-        except Exception:
-            pass
+    # NOTE: Do NOT call ``ti.init`` at module-import time. Doing so binds
+    # Taichi's CUDA context to whatever thread happens to import this module
+    # (almost always the main thread). When the host application later wants
+    # to drive Taichi from a different thread (for example a dedicated worker
+    # thread that owns the CUDA context for the whole process), the eager
+    # init left behind by this module would cause ``CUDA_ERROR_INVALID_CONTEXT``
+    # on the first ``ti.reset()``/``ti.init()`` from the other thread.
+    #
+    # Taichi's ``@ti.func`` / ``@ti.kernel`` / ``@ti.data_oriented`` decorators
+    # do not require an active runtime to be evaluated, so deferring the init
+    # is safe. Renderer code below calls ``ensure_initialized()`` lazily when
+    # an instance is actually constructed.
     _HAS_TAICHI = True
 except ImportError:
     pass
@@ -293,6 +297,9 @@ if _HAS_TAICHI:
             emissive : np.ndarray, optional
                 (M,) array of emissive intensity per face (0-inf, used for Emissive materials)
             """
+            # Lazy Taichi init: deferred from module import (see top of file).
+            from ..simulator_gpu.init_taichi import ensure_initialized
+            ensure_initialized()
             self.n_vertices = len(vertices)
             self.n_triangles = len(indices)
             
@@ -646,6 +653,9 @@ if _HAS_TAICHI:
             max_depth : int
                 Maximum ray bounce depth
             """
+            # Lazy Taichi init: deferred from module import (see top of file).
+            from ..simulator_gpu.init_taichi import ensure_initialized
+            ensure_initialized()
             self.width = width
             self.height = height
             self.samples_per_pixel = samples_per_pixel
@@ -1086,9 +1096,11 @@ if _HAS_TAICHI:
             img = self.pixels.to_numpy()
             img = (img * 255).clip(0, 255).astype(np.uint8)
             # Transpose to (H, W, 3) and flip vertically
+            # Image-space conversion (Taichi buffer → row-major image);
+            # not a geographic frame conversion (see utils/orientation.py).
             img = np.transpose(img, (1, 0, 2))
             img = np.flipud(img)
-            
+
             return img
         
         def render_to_file(self, filepath: str, show_progress: bool = True):
@@ -1244,6 +1256,9 @@ class GPURenderer:
         """
         if not _HAS_TAICHI:
             raise ImportError("Taichi is required for GPU rendering. Install with: pip install taichi")
+        # Lazy Taichi init: deferred from module import (see top of file).
+        from ..simulator_gpu.init_taichi import ensure_initialized
+        ensure_initialized()
         
         self.taichi_renderer = TaichiRenderer(
             width=width,
@@ -1466,12 +1481,21 @@ class GPURenderer:
                 except Exception:
                     pass
                 
-                # Normalize DEM
-                try:
-                    dem_norm = np.asarray(ground_dem_grid, dtype=float)
-                    dem_norm = dem_norm - np.nanmin(dem_norm)
-                except Exception:
-                    dem_norm = ground_dem_grid
+                # Derive DEM from voxel grid for consistent alignment
+                voxel_classes = getattr(city.voxels, 'classes', None)
+                if voxel_classes is not None and getattr(voxel_classes, 'ndim', 0) == 3:
+                    lc_mask = (voxel_classes >= 1)
+                    k_indices = np.arange(voxel_classes.shape[2])
+                    masked_k = np.where(lc_mask, k_indices[None, None, :], -1)
+                    k_top_grid = np.max(masked_k, axis=2)
+                    k_top_grid = np.maximum(k_top_grid, 0)
+                    dem_norm = k_top_grid.astype(float) * float(meshsize)
+                else:
+                    try:
+                        dem_norm = np.asarray(ground_dem_grid, dtype=float)
+                        dem_norm = dem_norm - np.nanmin(dem_norm)
+                    except Exception:
+                        dem_norm = ground_dem_grid
                 
                 # Determine color range
                 sim_vals = np.asarray(ground_sim_grid, dtype=float)
@@ -1579,6 +1603,8 @@ class GPURenderer:
             self.taichi_renderer.render_to_file(output_path, show_progress)
             img = self.taichi_renderer.pixels.to_numpy()
             img = (img * 255).clip(0, 255).astype(np.uint8)
+            # Image-space conversion (Taichi buffer → row-major image);
+            # not a geographic frame conversion (see utils/orientation.py).
             img = np.transpose(img, (1, 0, 2))
             img = np.flipud(img)
             return img
@@ -1774,11 +1800,21 @@ class GPURenderer:
                 except Exception:
                     pass
                 
-                try:
-                    dem_norm = np.asarray(ground_dem_grid, dtype=float)
-                    dem_norm = dem_norm - np.nanmin(dem_norm)
-                except Exception:
-                    dem_norm = ground_dem_grid
+                # Derive DEM from voxel grid for consistent alignment
+                voxel_classes = getattr(city.voxels, 'classes', None)
+                if voxel_classes is not None and getattr(voxel_classes, 'ndim', 0) == 3:
+                    lc_mask = (voxel_classes >= 1)
+                    k_indices = np.arange(voxel_classes.shape[2])
+                    masked_k = np.where(lc_mask, k_indices[None, None, :], -1)
+                    k_top_grid = np.max(masked_k, axis=2)
+                    k_top_grid = np.maximum(k_top_grid, 0)
+                    dem_norm = k_top_grid.astype(float) * float(meshsize)
+                else:
+                    try:
+                        dem_norm = np.asarray(ground_dem_grid, dtype=float)
+                        dem_norm = dem_norm - np.nanmin(dem_norm)
+                    except Exception:
+                        dem_norm = ground_dem_grid
                 
                 sim_vals = np.asarray(ground_sim_grid, dtype=float)
                 finite = np.isfinite(sim_vals)
@@ -2057,11 +2093,21 @@ class GPURenderer:
                 except Exception:
                     pass
                 
-                try:
-                    dem_norm = np.asarray(dem_grid, dtype=float)
-                    dem_norm = dem_norm - np.nanmin(dem_norm)
-                except Exception:
-                    dem_norm = dem_grid
+                # Derive DEM from voxel grid for consistent alignment
+                voxel_classes = getattr(city.voxels, 'classes', None)
+                if voxel_classes is not None and getattr(voxel_classes, 'ndim', 0) == 3:
+                    lc_mask = (voxel_classes >= 1)
+                    k_indices = np.arange(voxel_classes.shape[2])
+                    masked_k = np.where(lc_mask, k_indices[None, None, :], -1)
+                    k_top_grid = np.max(masked_k, axis=2)
+                    k_top_grid = np.maximum(k_top_grid, 0)
+                    dem_norm = k_top_grid.astype(float) * float(meshsize)
+                else:
+                    try:
+                        dem_norm = np.asarray(dem_grid, dtype=float)
+                        dem_norm = dem_norm - np.nanmin(dem_norm)
+                    except Exception:
+                        dem_norm = dem_grid
                 
                 sim_vals = np.asarray(ground_sim_grid, dtype=float)
                 finite = np.isfinite(sim_vals)

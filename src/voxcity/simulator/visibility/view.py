@@ -13,6 +13,8 @@ from ..common.raytracing import (
 from ...exporter.obj import grid_to_obj
 import matplotlib.pyplot as plt
 
+from ..common.coordinates import scene_points_to_uv_domain, scene_vectors_to_uv_domain
+
 
 def get_view_index(voxcity, mode=None, hit_values=None, inclusion_mode=True, fast_path=True, **kwargs):
     voxel_data = voxcity.voxels.classes
@@ -43,6 +45,7 @@ def get_view_index(voxcity, mode=None, hit_values=None, inclusion_mode=True, fas
 
     tree_k = kwargs.get("tree_k", 0.5)
     tree_lad = kwargs.get("tree_lad", 1.0)
+    include_building_roofs = kwargs.get("include_building_roofs", False)
 
     if str(ray_sampling).lower() == "fibonacci":
         ray_directions = _generate_ray_directions_fibonacci(int(N_rays), elevation_min_degrees, elevation_max_degrees)
@@ -67,14 +70,14 @@ def get_view_index(voxcity, mode=None, hit_values=None, inclusion_mode=True, fas
                 is_tree, is_target if is_target is not None else np.zeros(1, dtype=np.bool_),
                 is_allowed if is_allowed is not None else np.zeros(1, dtype=np.bool_),
                 is_blocker_inc if is_blocker_inc is not None else np.zeros(1, dtype=np.bool_),
-                inclusion_mode, trees_in_targets
+                inclusion_mode, trees_in_targets, include_building_roofs
             )
         except Exception:
-            vi_map = compute_vi_map_generic(voxel_data, ray_directions, view_height_voxel, hit_values, meshsize, tree_k, tree_lad, inclusion_mode)
+            vi_map = compute_vi_map_generic(voxel_data, ray_directions, view_height_voxel, hit_values, meshsize, tree_k, tree_lad, inclusion_mode, include_building_roofs=include_building_roofs)
     else:
-        vi_map = compute_vi_map_generic(voxel_data, ray_directions, view_height_voxel, hit_values, meshsize, tree_k, tree_lad, inclusion_mode)
+        vi_map = compute_vi_map_generic(voxel_data, ray_directions, view_height_voxel, hit_values, meshsize, tree_k, tree_lad, inclusion_mode, include_building_roofs=include_building_roofs)
 
-    cmap = plt.cm.get_cmap(colormap).copy()
+    cmap = plt.get_cmap(colormap).copy()
     cmap.set_bad(color='lightgray')
     plt.figure(figsize=(10, 8))
     plt.imshow(vi_map, origin='lower', cmap=cmap, vmin=vmin, vmax=vmax)
@@ -121,15 +124,16 @@ def get_sky_view_factor_map(voxcity, show_plot=False, **kwargs):
     N_rays = kwargs.get("N_rays", N_azimuth * N_elevation)
     tree_k = kwargs.get("tree_k", 0.6)
     tree_lad = kwargs.get("tree_lad", 1.0)
+    include_building_roofs = kwargs.get("include_building_roofs", False)
     hit_values = (0,)
     inclusion_mode = False
     if str(ray_sampling).lower() == "fibonacci":
         ray_directions = _generate_ray_directions_fibonacci(int(N_rays), elevation_min_degrees, elevation_max_degrees)
     else:
         ray_directions = _generate_ray_directions_grid(int(N_azimuth), int(N_elevation), elevation_min_degrees, elevation_max_degrees)
-    vi_map = compute_vi_map_generic(voxel_data, ray_directions, view_height_voxel, hit_values, meshsize, tree_k, tree_lad, inclusion_mode)
+    vi_map = compute_vi_map_generic(voxel_data, ray_directions, view_height_voxel, hit_values, meshsize, tree_k, tree_lad, inclusion_mode, include_building_roofs=include_building_roofs)
     if show_plot:
-        cmap = plt.cm.get_cmap(colormap).copy()
+        cmap = plt.get_cmap(colormap).copy()
         cmap.set_bad(color='lightgray')
         plt.figure(figsize=(10, 8))
         plt.imshow(vi_map, origin='lower', cmap=cmap, vmin=vmin, vmax=vmax)
@@ -300,6 +304,77 @@ def _compute_view_factor_faces_progress(face_centers, face_normals, hemisphere_d
     return results
 
 
+@njit(parallel=True, cache=True, fastmath=True, nogil=True)
+def _compute_sky_diffuse_factor_faces(face_centers, face_normals, sky_dirs, sky_weights, vox_is_tree, vox_is_target, vox_is_allowed, vox_is_opaque, meshsize, att, att_cutoff, grid_bounds_real, boundary_epsilon):
+    n_faces = face_centers.shape[0]
+    out = np.empty(n_faces, dtype=np.float64)
+    for f in prange(n_faces):
+        center = face_centers[f]
+        normal = face_normals[f]
+        is_vertical = (abs(normal[2]) < 0.01)
+        on_x_min = (abs(center[0] - grid_bounds_real[0, 0]) < boundary_epsilon)
+        on_y_min = (abs(center[1] - grid_bounds_real[0, 1]) < boundary_epsilon)
+        on_x_max = (abs(center[0] - grid_bounds_real[1, 0]) < boundary_epsilon)
+        on_y_max = (abs(center[1] - grid_bounds_real[1, 1]) < boundary_epsilon)
+        if is_vertical and (on_x_min or on_y_min or on_x_max or on_y_max):
+            out[f] = np.nan
+            continue
+
+        nrm = (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]) ** 0.5
+        if nrm < 1e-12:
+            out[f] = 0.0
+            continue
+        invn = 1.0 / nrm
+        nx = normal[0] * invn
+        ny = normal[1] * invn
+        nz = normal[2] * invn
+
+        ox = center[0] / meshsize + nx * 0.51
+        oy = center[1] / meshsize + ny * 0.51
+        oz = center[2] / meshsize + nz * 0.51
+        origin = np.array((ox, oy, oz), dtype=np.float64)
+
+        numerator = 0.0
+        denominator = 0.0
+        for i in range(sky_dirs.shape[0]):
+            dx = sky_dirs[i, 0]
+            dy = sky_dirs[i, 1]
+            dz = sky_dirs[i, 2]
+            if dz <= 0.0:
+                continue
+            weight = sky_weights[i]
+            horizontal_cos = dz
+            denominator += horizontal_cos * weight
+
+            surface_cos = nx * dx + ny * dy + nz * dz
+            if surface_cos <= 0.0:
+                continue
+
+            visible = _ray_visibility_contrib(
+                origin,
+                np.array((dx, dy, dz), dtype=np.float64),
+                vox_is_tree,
+                vox_is_target,
+                vox_is_allowed,
+                vox_is_opaque,
+                att,
+                att_cutoff,
+                False,
+                False,
+            )
+            numerator += visible * surface_cos * weight
+
+        out[f] = 0.0 if denominator <= 1e-12 else numerator / denominator
+    return out
+
+
+def _sky_diffuse_weights(ray_directions, ray_sampling):
+    if str(ray_sampling).lower() == "fibonacci":
+        return np.ones(len(ray_directions), dtype=np.float64)
+    weights = np.sqrt(np.clip(1.0 - ray_directions[:, 2] * ray_directions[:, 2], 0.0, 1.0))
+    return weights.astype(np.float64)
+
+
 def compute_view_factor_for_all_faces(face_centers, face_normals, hemisphere_dirs, voxel_data, meshsize, tree_k, tree_lad, target_values, inclusion_mode, grid_bounds_real, boundary_epsilon, offset_vox=0.51):
     n_faces = face_centers.shape[0]
     face_vf_values = np.zeros(n_faces, dtype=np.float64)
@@ -385,7 +460,7 @@ def get_surface_view_factor(voxcity, **kwargs):
     import matplotlib.cm as cm
     import matplotlib.colors as mcolors
     import os
-    from ...geoprocessor.mesh import create_voxel_mesh
+    from ...geoprocessor.mesh import create_voxel_mesh, BUILDING_SURFACE_CLASSES
     voxel_data = voxcity.voxels.classes
     meshsize = voxcity.voxels.meta.meshsize
     building_id_grid = voxcity.buildings.ids
@@ -403,7 +478,10 @@ def get_surface_view_factor(voxcity, **kwargs):
     tree_lad = kwargs.get("tree_lad", 1.0)
     target_values = kwargs.get("target_values", (0,))
     inclusion_mode = kwargs.get("inclusion_mode", False)
-    building_class_id = kwargs.get("building_class_id", -3)
+    sky_diffuse = bool(kwargs.get("sky_diffuse", False))
+    # Building surfaces include window/glass cells (-16) -- they are the building's
+    # outer skin, not a separate object -- so they receive view-factor values too.
+    building_class_id = kwargs.get("building_class_id", BUILDING_SURFACE_CLASSES)
     try:
         building_mesh = create_voxel_mesh(
             voxel_data,
@@ -420,8 +498,8 @@ def get_surface_view_factor(voxcity, **kwargs):
         return None
     if progress_report:
         print(f"Processing view factor for {len(building_mesh.faces)} faces...")
-    face_centers = building_mesh.triangles_center
-    face_normals = building_mesh.face_normals
+    face_centers = scene_points_to_uv_domain(building_mesh.triangles_center)
+    face_normals = scene_vectors_to_uv_domain(building_mesh.face_normals)
     if str(ray_sampling).lower() == "fibonacci":
         hemisphere_dirs = _generate_ray_directions_fibonacci(int(N_rays), 0.0, 90.0)
     else:
@@ -432,7 +510,23 @@ def get_surface_view_factor(voxcity, **kwargs):
     boundary_epsilon = meshsize * 0.05
     fast_path = kwargs.get("fast_path", True)
     face_vf_values = None
-    if fast_path:
+    if sky_diffuse:
+        vox_is_tree, vox_is_target, vox_is_allowed, vox_is_opaque = _prepare_masks_for_view(
+            voxel_data, (0,), False
+        )
+        att = float(np.exp(-tree_k * tree_lad * meshsize))
+        att_cutoff = 0.01
+        sky_weights = _sky_diffuse_weights(hemisphere_dirs, ray_sampling)
+        face_vf_values = _compute_sky_diffuse_factor_faces(
+            face_centers.astype(np.float64),
+            face_normals.astype(np.float64),
+            hemisphere_dirs.astype(np.float64),
+            sky_weights.astype(np.float64),
+            vox_is_tree, vox_is_target, vox_is_allowed, vox_is_opaque,
+            float(meshsize), float(att), float(att_cutoff),
+            grid_bounds_real.astype(np.float64), float(boundary_epsilon),
+        )
+    elif fast_path:
         try:
             vox_is_tree, vox_is_target, vox_is_allowed, vox_is_opaque = _prepare_masks_for_view(voxel_data, target_values, inclusion_mode)
             att = float(np.exp(-tree_k * tree_lad * meshsize))
@@ -469,6 +563,8 @@ def get_surface_view_factor(voxcity, **kwargs):
     if not hasattr(building_mesh, 'metadata'):
         building_mesh.metadata = {}
     building_mesh.metadata[value_name] = face_vf_values
+    if sky_diffuse:
+        building_mesh.metadata['svf_kind'] = 'sky_diffuse_factor'
     obj_export = kwargs.get("obj_export", False)
     if obj_export:
         output_dir = kwargs.get("output_directory", "output")

@@ -24,6 +24,69 @@ from .grids import (
 from .voxelizer import Voxelizer
 
 
+def _flatten_water_dem_by_component(
+    dem_grid: np.ndarray,
+    land_cover_grid: np.ndarray,
+    land_cover_source: str,
+    *,
+    enabled: bool = True,
+    connectivity: int = 4,
+):
+    if not enabled:
+        return dem_grid, {
+            "applied": False,
+            "reason": "disabled",
+            "water_body_count": 0,
+            "water_cell_count": 0,
+            "water_dem_min_values": [],
+        }
+
+    if connectivity not in (4, 8):
+        raise ValueError("water_dem_connectivity must be 4 or 8")
+
+    if land_cover_source == "OpenStreetMap":
+        standard_land_cover = land_cover_grid + 1
+    else:
+        from ..utils.lc import convert_land_cover
+        standard_land_cover = convert_land_cover(land_cover_grid, land_cover_source=land_cover_source)
+
+    water_mask = standard_land_cover == 9
+    water_cell_count = int(np.count_nonzero(water_mask))
+    if water_cell_count == 0:
+        return dem_grid, {
+            "applied": False,
+            "reason": "no_water_cells",
+            "water_body_count": 0,
+            "water_cell_count": 0,
+            "water_dem_min_values": [],
+        }
+
+    from scipy import ndimage
+    structure = ndimage.generate_binary_structure(2, 1 if connectivity == 4 else 2)
+    labels, water_body_count = ndimage.label(water_mask, structure=structure)
+
+    flattened = dem_grid.copy()
+    water_dem_min_values = []
+    applied = False
+    for water_body_id in range(1, water_body_count + 1):
+        component_mask = labels == water_body_id
+        finite_mask = component_mask & np.isfinite(dem_grid)
+        if not np.any(finite_mask):
+            continue
+        water_min = float(np.min(dem_grid[finite_mask]))
+        flattened[component_mask] = water_min
+        water_dem_min_values.append(water_min)
+        applied = True
+
+    return flattened, {
+        "applied": applied,
+        "reason": "applied" if applied else "no_finite_water_dem_values",
+        "water_body_count": int(water_body_count),
+        "water_cell_count": water_cell_count,
+        "water_dem_min_values": water_dem_min_values,
+    }
+
+
 class VoxCityPipeline:
     def __init__(self, meshsize: float, rectangle_vertices, crs: str = "EPSG:4326") -> None:
         self.meshsize = float(meshsize)
@@ -144,18 +207,47 @@ class VoxCityPipeline:
                 **{**cfg.dem_options, **kwargs}
             )
 
+        flatten_water_dem = kwargs.get(
+            "flatten_water_dem",
+            cfg.dem_options.get("flatten_water_dem", True),
+        )
+        water_dem_connectivity = kwargs.get(
+            "water_dem_connectivity",
+            cfg.dem_options.get("water_dem_connectivity", 4),
+        )
+
         ro = cfg.remove_perimeter_object
         if (ro is not None) and (ro > 0):
             w_peri = int(ro * bh.shape[0] + 0.5)
             h_peri = int(ro * bh.shape[1] + 0.5)
             canopy_top[:w_peri, :] = canopy_top[-w_peri:, :] = canopy_top[:, :h_peri] = canopy_top[:, -h_peri:] = 0
             canopy_bottom[:w_peri, :] = canopy_bottom[-w_peri:, :] = canopy_bottom[:, :h_peri] = canopy_bottom[:, -h_peri:] = 0
+            # Set land cover to "Developed space" in perimeter cells.
+            # land_cover_grid uses 0-based source-specific indices; find the value
+            # that converts to standard class 11 for the current source.
+            from ..utils.lc import convert_land_cover as _cvt_lc
+            if lc_src_effective == 'OpenStreetMap':
+                _developed_src_val = 10  # 10 + 1 = 11
+            else:
+                _probe = np.arange(20, dtype=land_cover_grid.dtype)
+                _converted = _cvt_lc(_probe, land_cover_source=lc_src_effective)
+                _matches = np.where(_converted == 11)[0]
+                _developed_src_val = int(_matches[0]) if len(_matches) > 0 else 10
+            land_cover_grid[:w_peri, :] = land_cover_grid[-w_peri:, :] = land_cover_grid[:, :h_peri] = land_cover_grid[:, -h_peri:] = _developed_src_val
             ids1 = np.unique(bid[:w_peri, :][bid[:w_peri, :] > 0]); ids2 = np.unique(bid[-w_peri:, :][bid[-w_peri:, :] > 0])
             ids3 = np.unique(bid[:, :h_peri][bid[:, :h_peri] > 0]); ids4 = np.unique(bid[:, -h_peri:][bid[:, -h_peri:] > 0])
             for rid in np.concatenate((ids1, ids2, ids3, ids4)):
                 pos = np.where(bid == rid)
                 bh[pos] = 0
                 bmin[pos] = [[] for _ in range(len(bmin[pos]))]
+
+        dem, water_dem_info = _flatten_water_dem_by_component(
+            dem,
+            land_cover_grid,
+            lc_src_effective,
+            enabled=bool(flatten_water_dem),
+            connectivity=int(water_dem_connectivity),
+        )
 
         voxelizer = Voxelizer(
             voxel_size=cfg.meshsize,
@@ -176,11 +268,15 @@ class VoxCityPipeline:
         
         # Build extras dict
         extras_dict = {
-            "building_gdf": building_gdf_out,
+            "building_gdf": self._patch_building_gdf(building_gdf_out, cfg.building_options, kwargs),
             "land_cover_source": lc_src_effective,
             "building_source": cfg.building_source,
             "dem_source": cfg.dem_source,
             "canopy_height_source": cfg.canopy_height_source,
+            "trunk_height_ratio": cfg.trunk_height_ratio,
+            "flatten_water_dem": bool(flatten_water_dem),
+            "water_dem_connectivity": int(water_dem_connectivity),
+            "water_dem_flattening": water_dem_info,
         }
         
         # Include tree_gdf if the canopy strategy created one (e.g., OSM source)
@@ -198,6 +294,27 @@ class VoxCityPipeline:
             canopy_height_bottom=canopy_bottom,
             extras=extras_dict,
         )
+
+    @staticmethod
+    def _patch_building_gdf(gdf, building_options, kwargs):
+        """Apply complement_height to NaN/zero-height rows and mark them."""
+        if gdf is None or len(gdf) == 0:
+            return gdf
+        import pandas as pd
+        gdf = gdf.copy()
+        complement_height = (
+            kwargs.get("building_complement_height")
+            or building_options.get("building_complement_height")
+        )
+        if complement_height is None:
+            complement_height = 10
+        if "height" in gdf.columns:
+            mask = gdf["height"].isna() | (gdf["height"] == 0)
+            gdf["height_estimated"] = mask
+            gdf.loc[mask, "height"] = complement_height
+        else:
+            gdf["height_estimated"] = False
+        return gdf
 
     def _visualize_grids_after_parallel(
         self, land_cover_grid, building_height_grid, canopy_top, dem_grid,
@@ -220,7 +337,7 @@ class VoxCityPipeline:
             for i, name in int_to_class.items():
                 land_cover_grid_str[land_cover_grid == i] = name
             color_map = {cls: [r/255, g/255, b/255] for (r,g,b), cls in land_cover_classes.items()}
-            visualize_land_cover_grid(np.flipud(land_cover_grid_str), meshsize, color_map, land_cover_classes)
+            visualize_land_cover_grid(land_cover_grid_str, meshsize, color_map, land_cover_classes)
         except Exception as e:
             get_logger(__name__).warning("Land cover visualization failed: %s", e)
         
@@ -228,7 +345,7 @@ class VoxCityPipeline:
         try:
             building_height_grid_nan = building_height_grid.copy().astype(float)
             building_height_grid_nan[building_height_grid_nan == 0] = np.nan
-            visualize_numerical_grid(np.flipud(building_height_grid_nan), meshsize, "building height (m)", cmap='viridis', label='Value')
+            visualize_numerical_grid(building_height_grid_nan, meshsize, "building height (m)", cmap='viridis', label='Value')
         except Exception as e:
             get_logger(__name__).warning("Building height visualization failed: %s", e)
         
@@ -237,13 +354,13 @@ class VoxCityPipeline:
             try:
                 canopy_height_grid_nan = canopy_top.copy()
                 canopy_height_grid_nan[canopy_height_grid_nan == 0] = np.nan
-                visualize_numerical_grid(np.flipud(canopy_height_grid_nan), meshsize, "Tree canopy height", cmap='Greens', label='Tree canopy height (m)')
+                visualize_numerical_grid(canopy_height_grid_nan, meshsize, "Tree canopy height", cmap='Greens', label='Tree canopy height (m)')
             except Exception as e:
                 get_logger(__name__).warning("Canopy height visualization failed: %s", e)
         
         # Visualize DEM
         try:
-            visualize_numerical_grid(np.flipud(dem_grid), meshsize, title='Digital Elevation Model', cmap='terrain', label='Elevation (m)')
+            visualize_numerical_grid(dem_grid, meshsize, title='Digital Elevation Model', cmap='terrain', label='Elevation (m)')
         except Exception as e:
             get_logger(__name__).warning("DEM visualization failed: %s", e)
 
@@ -579,7 +696,7 @@ class OSMCanopyStrategy(CanopySourceStrategy):
             from ..visualizer.grids import visualize_numerical_grid
             canopy_vis = canopy_top.copy()
             canopy_vis[canopy_vis == 0] = np.nan
-            visualize_numerical_grid(np.flipud(canopy_vis), meshsize, "Tree canopy height (top)", cmap='Greens', label='Tree canopy height (m)')
+            visualize_numerical_grid(canopy_vis, meshsize, "Tree canopy height (top)", cmap='Greens', label='Tree canopy height (m)')
         
         return canopy_top, canopy_bottom
 

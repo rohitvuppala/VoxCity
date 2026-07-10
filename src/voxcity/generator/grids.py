@@ -35,8 +35,12 @@ from ..geoprocessor.raster import (
 
 from ..utils.lc import convert_land_cover_array, get_land_cover_classes, get_source_class_descriptions
 from ..geoprocessor.io import get_gdf_from_gpkg
+from ..geoprocessor.utils import normalize_rectangle_vertices
 from ..visualizer.grids import visualize_land_cover_grid, visualize_numerical_grid
+from ..utils.logging import get_logger
+from ..errors import ProcessingError
 
+_logger = get_logger(__name__)
 
 # Track last effective land cover source to help downstream components (e.g., voxelizer)
 _LAST_EFFECTIVE_LC_SOURCE = None
@@ -46,19 +50,22 @@ def get_last_effective_land_cover_source():
 
 
 def get_land_cover_grid(rectangle_vertices, meshsize, source, output_dir, print_class_info=True, **kwargs):
+    if rectangle_vertices is not None:
+        rectangle_vertices = normalize_rectangle_vertices(rectangle_vertices)
+
     quiet = kwargs.get('quiet', False)
     if not quiet:
-        print("Creating Land Use Land Cover grid\n ")
-        print(f"Data source: {source}")
+        _logger.info("Creating Land Use Land Cover grid\n ")
+        _logger.info(f"Data source: {source}")
         if print_class_info:
-            print(get_source_class_descriptions(source))
+            _logger.info(get_source_class_descriptions(source))
 
     if source not in ["OpenStreetMap", "OpenEarthMapJapan"]:
         try:
             initialize_earth_engine()
         except Exception as e:
             if not quiet:
-                print("Earth Engine unavailable (", str(e), ") — falling back to OpenStreetMap for land cover.")
+                _logger.info("Earth Engine unavailable (%s) — falling back to OpenStreetMap for land cover.", e)
             source = 'OpenStreetMap'
 
     os.makedirs(output_dir, exist_ok=True)
@@ -75,10 +82,10 @@ def get_land_cover_grid(rectangle_vertices, meshsize, source, output_dir, print_
             # If collection is empty, image operations may fail; guard with try/except
             save_geotiff(image, geotiff_path, scale=meshsize, region=roi, crs='EPSG:4326')
             if (not os.path.exists(geotiff_path)) or (os.path.getsize(geotiff_path) == 0):
-                raise RuntimeError("Urbanwatch export produced no file")
+                raise ProcessingError("Urbanwatch export produced no file")
         except Exception as e:
             if not quiet:
-                print("Urbanwatch coverage not found for AOI; falling back to OpenStreetMap (reason:", str(e), ")")
+                _logger.info("Urbanwatch coverage not found for AOI; falling back to OpenStreetMap (reason: %s)", e)
             effective_source = 'OpenStreetMap'
             land_cover_gdf = load_land_cover_gdf_from_osm(rectangle_vertices)
     elif source == 'ESA WorldCover':
@@ -130,7 +137,7 @@ def get_land_cover_grid(rectangle_vertices, meshsize, source, output_dir, print_
 
     grid_vis = kwargs.get("gridvis", True)
     if grid_vis:
-        visualize_land_cover_grid(np.flipud(land_cover_grid_str), meshsize, color_map, land_cover_classes)
+        visualize_land_cover_grid(land_cover_grid_str, meshsize, color_map, land_cover_classes)
 
     # Record effective source for downstream consumers
     global _LAST_EFFECTIVE_LC_SOURCE
@@ -141,21 +148,24 @@ def get_land_cover_grid(rectangle_vertices, meshsize, source, output_dir, print_
 
 
 def get_building_height_grid(rectangle_vertices, meshsize, source, output_dir, building_gdf=None, **kwargs):
+    if rectangle_vertices is not None:
+        rectangle_vertices = normalize_rectangle_vertices(rectangle_vertices)
+
     ee_required_sources = {"Open Building 2.5D Temporal"}
     if source in ee_required_sources:
         initialize_earth_engine()
 
     quiet = kwargs.get('quiet', False)
     if not quiet:
-        print("Creating Building Height grid\n ")
-        print(f"Base data source: {source}")
+        _logger.info("Creating Building Height grid\n ")
+        _logger.info(f"Base data source: {source}")
 
     os.makedirs(output_dir, exist_ok=True)
 
     if building_gdf is not None:
         gdf = building_gdf
         if not quiet:
-            print("Using provided GeoDataFrame for building data")
+            _logger.info("Using provided GeoDataFrame for building data")
     else:
         floor_height = kwargs.get("floor_height", 3.0)
         if source == 'Microsoft Building Footprints':
@@ -183,7 +193,7 @@ def get_building_height_grid(rectangle_vertices, meshsize, source, output_dir, b
     try:
         comp_label = building_complementary_source if building_complementary_source not in (None, "") else "None"
         if not quiet:
-            print(f"Complementary data source: {comp_label}")
+            _logger.info(f"Complementary data source: {comp_label}")
     except Exception:
         pass
     building_complement_height = kwargs.get("building_complement_height")
@@ -202,7 +212,7 @@ def get_building_height_grid(rectangle_vertices, meshsize, source, output_dir, b
                 building_height_grid, building_min_height_grid, building_id_grid, filtered_buildings = create_building_height_grid_from_gdf_polygon(gdf, meshsize, rectangle_vertices, geotiff_path_comp=geotiff_path_comp, complement_height=building_complement_height, overlapping_footprint=overlapping_footprint)
             except Exception as e:
                 if not quiet:
-                    print("Open Building 2.5D Temporal requires Earth Engine (", str(e), ") — proceeding without complementary raster.")
+                    _logger.info("Open Building 2.5D Temporal requires Earth Engine (%s) — proceeding without complementary raster.", e)
                 building_height_grid, building_min_height_grid, building_id_grid, filtered_buildings = create_building_height_grid_from_gdf_polygon(gdf, meshsize, rectangle_vertices, complement_height=building_complement_height, overlapping_footprint=overlapping_footprint)
         elif building_complementary_source in ["England 1m DSM - DTM", "Netherlands 0.5m DSM - DTM"]:
             try:
@@ -213,7 +223,7 @@ def get_building_height_grid(rectangle_vertices, meshsize, source, output_dir, b
                 building_height_grid, building_min_height_grid, building_id_grid, filtered_buildings = create_building_height_grid_from_gdf_polygon(gdf, meshsize, rectangle_vertices, geotiff_path_comp=geotiff_path_comp, complement_height=building_complement_height, overlapping_footprint=overlapping_footprint)
             except Exception as e:
                 if not quiet:
-                    print("DSM-DTM complementary raster requires Earth Engine (", str(e), ") — proceeding without complementary raster.")
+                    _logger.info("DSM-DTM complementary raster requires Earth Engine (%s) — proceeding without complementary raster.", e)
                 building_height_grid, building_min_height_grid, building_id_grid, filtered_buildings = create_building_height_grid_from_gdf_polygon(gdf, meshsize, rectangle_vertices, complement_height=building_complement_height, overlapping_footprint=overlapping_footprint)
         else:
             if building_complementary_source == 'Microsoft Building Footprints':
@@ -240,16 +250,19 @@ def get_building_height_grid(rectangle_vertices, meshsize, source, output_dir, b
     if grid_vis:
         building_height_grid_nan = building_height_grid.copy()
         building_height_grid_nan[building_height_grid_nan == 0] = np.nan
-        visualize_numerical_grid(np.flipud(building_height_grid_nan), meshsize, "building height (m)", cmap='viridis', label='Value')
+        visualize_numerical_grid(building_height_grid_nan, meshsize, "building height (m)", cmap='viridis', label='Value')
 
     return building_height_grid, building_min_height_grid, building_id_grid, filtered_buildings
 
 
 def get_canopy_height_grid(rectangle_vertices, meshsize, source, output_dir, **kwargs):
+    if rectangle_vertices is not None:
+        rectangle_vertices = normalize_rectangle_vertices(rectangle_vertices)
+
     quiet = kwargs.get('quiet', False)
     if not quiet:
-        print("Creating Canopy Height grid\n ")
-        print(f"Data source: {source}")
+        _logger.info("Creating Canopy Height grid\n ")
+        _logger.info(f"Data source: {source}")
 
     os.makedirs(output_dir, exist_ok=True)
 
@@ -285,7 +298,7 @@ def get_canopy_height_grid(rectangle_vertices, meshsize, source, output_dir, **k
         grid_vis = kwargs.get("gridvis", True)
         if grid_vis:
             vis = canopy_top.copy(); vis[vis == 0] = np.nan
-            visualize_numerical_grid(np.flipud(vis), meshsize, "Tree canopy height (top)", cmap='Greens', label='Tree canopy height (m)')
+            visualize_numerical_grid(vis, meshsize, "Tree canopy height (top)", cmap='Greens', label='Tree canopy height (m)')
         return canopy_top, canopy_bottom
 
     if source in ('GeoDataFrame', 'tree_gdf', 'Tree_GeoDataFrame', 'GDF'):
@@ -306,7 +319,7 @@ def get_canopy_height_grid(rectangle_vertices, meshsize, source, output_dir, **k
         if grid_vis:
             vis = canopy_top.copy()
             vis[vis == 0] = np.nan
-            visualize_numerical_grid(np.flipud(vis), meshsize, "Tree canopy height (top)", cmap='Greens', label='Tree canopy height (m)')
+            visualize_numerical_grid(vis, meshsize, "Tree canopy height (top)", cmap='Greens', label='Tree canopy height (m)')
 
         return canopy_top, canopy_bottom
 
@@ -314,7 +327,7 @@ def get_canopy_height_grid(rectangle_vertices, meshsize, source, output_dir, **k
         initialize_earth_engine()
     except Exception as e:
         if not quiet:
-            print("Earth Engine unavailable (", str(e), ") — falling back to Static canopy heights.")
+            _logger.info("Earth Engine unavailable (%s) — falling back to Static canopy heights.", e)
         # Re-enter with explicit Static logic using land cover mask
         return get_canopy_height_grid(rectangle_vertices, meshsize, 'Static', output_dir, **kwargs)
 
@@ -333,6 +346,11 @@ def get_canopy_height_grid(rectangle_vertices, meshsize, source, output_dir, **k
     save_geotiff(image, geotiff_path, scale=meshsize, region=roi, crs='EPSG:4326')
     canopy_height_grid = create_height_grid_from_geotiff_polygon(geotiff_path, meshsize, rectangle_vertices)
 
+    # The ETH dataset stores canopy height as uint8 and uses 255 as its
+    # nodata / "no canopy" sentinel.  Replace with 0 so downstream code
+    # treats those cells as bare ground instead of 255-metre-tall trees.
+    canopy_height_grid = np.where(canopy_height_grid >= 255, 0, canopy_height_grid)
+
     trunk_height_ratio = kwargs.get("trunk_height_ratio")
     if trunk_height_ratio is None:
         trunk_height_ratio = 11.76 / 19.98
@@ -342,24 +360,33 @@ def get_canopy_height_grid(rectangle_vertices, meshsize, source, output_dir, **k
     if grid_vis:
         canopy_height_grid_nan = canopy_height_grid.copy()
         canopy_height_grid_nan[canopy_height_grid_nan == 0] = np.nan
-        visualize_numerical_grid(np.flipud(canopy_height_grid_nan), meshsize, "Tree canopy height", cmap='Greens', label='Tree canopy height (m)')
+        visualize_numerical_grid(canopy_height_grid_nan, meshsize, "Tree canopy height", cmap='Greens', label='Tree canopy height (m)')
     return canopy_height_grid, canopy_bottom_grid
 
 
 def get_dem_grid(rectangle_vertices, meshsize, source, output_dir, **kwargs):
+    if rectangle_vertices is not None:
+        rectangle_vertices = normalize_rectangle_vertices(rectangle_vertices)
+
     quiet = kwargs.get('quiet', False)
     if not quiet:
-        print("Creating Digital Elevation Model (DEM) grid\n ")
-        print(f"Data source: {source}")
+        _logger.info("Creating Digital Elevation Model (DEM) grid\n ")
+        _logger.info(f"Data source: {source}")
 
     if source == "Local file":
         geotiff_path = kwargs["dem_path"]
+    elif source == "GSI DEM Japan":
+        from ..downloader.gsi import save_gsi_dem_as_geotiff
+        geotiff_path = os.path.join(output_dir, "dem.tif")
+        save_gsi_dem_as_geotiff(
+            rectangle_vertices, geotiff_path, dem_type=kwargs.get("gsi_dem_type")
+        )
     else:
         try:
             initialize_earth_engine()
         except Exception as e:
             if not quiet:
-                print("Earth Engine unavailable (", str(e), ") — falling back to flat DEM.")
+                _logger.info("Earth Engine unavailable (%s) — falling back to flat DEM.", e)
             # Compute grid shape directly from rectangle_vertices and meshsize
             from ..geoprocessor.raster.core import compute_grid_shape
             grid_shape = compute_grid_shape(rectangle_vertices, meshsize)
@@ -387,7 +414,7 @@ def get_dem_grid(rectangle_vertices, meshsize, source, output_dir, **kwargs):
 
     grid_vis = kwargs.get("gridvis", True)
     if grid_vis:
-        visualize_numerical_grid(np.flipud(dem_grid), meshsize, title='Digital Elevation Model', cmap='terrain', label='Elevation (m)')
+        visualize_numerical_grid(dem_grid, meshsize, title='Digital Elevation Model', cmap='terrain', label='Elevation (m)')
 
     return dem_grid
 

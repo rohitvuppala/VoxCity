@@ -1,19 +1,43 @@
 """Mesh generation utilities for voxel and 2D grid visualization.
 
 Orientation contract:
-- Mesh builders expect 2D inputs (e.g., simulation grids, building_id grids)
-  to be provided in north_up orientation (row 0 = north/top) with columns
-  increasing eastward (col 0 = west/left). Any internal flips are
-  implementation details to match mesh coordinates.
+- Mesh builders expect VoxCity uv-layout arrays: axis 0 = u/north-ish,
+    axis 1 = v/east/right, axis 2 = z/up.
+- Rendered scene coordinates are GIS/CAD local coordinates: X = v/east,
+    Y = u/north, Z = up.
+- Do not flip arrays at this boundary. Only remap axes from array (u, v, z)
+    to scene (x=v, y=u, z).
 """
 
 import numpy as np
 import os
-import trimesh
+try:
+    import trimesh
+    _HAS_TRIMESH = True
+except ImportError:  # optional dependency
+    trimesh = None  # type: ignore
+    _HAS_TRIMESH = False
 import matplotlib.colors as mcolors
 import matplotlib.cm as cm
 import matplotlib.pyplot as plt
-from ..utils.orientation import ensure_orientation, ORIENTATION_NORTH_UP, ORIENTATION_SOUTH_UP
+from ..errors import ConfigurationError
+
+
+def _require_trimesh():
+    if not _HAS_TRIMESH:
+        raise ConfigurationError(
+            "This operation requires the optional dependency 'trimesh'. "
+            "Install it via 'pip install trimesh'."
+        )
+
+
+# Voxel classes that together form a building's exterior surface. Window/glass
+# (-16) cells replace the outer skin of building (-3) cells, so building-surface
+# simulations (solar irradiance, sky view factor, visibility) must treat both as
+# one continuous surface rather than dropping the glass faces.
+BUILDING_CLASS = -3
+WINDOW_CLASS = -16
+BUILDING_SURFACE_CLASSES = (BUILDING_CLASS, WINDOW_CLASS)
 
 def create_voxel_mesh(voxel_array, class_id, meshsize=1.0, building_id_grid=None, mesh_type=None):
     """
@@ -32,9 +56,13 @@ def create_voxel_mesh(voxel_array, class_id, meshsize=1.0, building_id_grid=None
         - -3: typically represents buildings
         Other values can represent different classes as defined by the application.
     
-    class_id : int
-        The ID of the class to extract. Only voxels with this ID will be included
-        in the output mesh.
+    class_id : int or iterable of int
+        The class ID(s) to extract. Only voxels whose value is in this set are
+        included in the output mesh. Passing several IDs treats them as one
+        solid group: faces are emitted only where the group meets a non-member
+        (e.g. building -3 + window/glass -16 form a single continuous surface,
+        with no internal face along their shared boundary). See
+        ``BUILDING_SURFACE_CLASSES`` for the standard building-surface set.
     
     meshsize : float, default=1.0
         The real-world size of each voxel in meters, applied uniformly to x, y, and z
@@ -87,130 +115,166 @@ def create_voxel_mesh(voxel_array, class_id, meshsize=1.0, building_id_grid=None
     - For buildings (class_id=-3), building IDs are tracked to maintain building identity.
     - The mesh preserves sharp edges, which is important for architectural visualization.
     """
-    # Find voxels of the current class
-    voxel_coords = np.argwhere(voxel_array == class_id)
+    _require_trimesh()
+    # Normalize class_id to a tuple of ints so a single class and a group of
+    # classes (e.g. building -3 + window -16) share one code path.
+    if isinstance(class_id, (int, np.integer)):
+        class_ids = (int(class_id),)
+    else:
+        class_ids = tuple(int(c) for c in class_id)
+    class_ids_set = set(class_ids)
+    # Find voxels belonging to any of the requested classes
+    voxel_coords = np.argwhere(np.isin(voxel_array, class_ids))
 
     if building_id_grid is not None:
-        building_id_grid_flipud = ensure_orientation(
-            building_id_grid,
-            ORIENTATION_NORTH_UP,
-            ORIENTATION_SOUTH_UP,
-        )
+        building_id_grid_uv = np.asarray(building_id_grid)
 
     if len(voxel_coords) == 0:
         return None
 
-    # Define the 6 faces of a unit cube (local coordinates 0..1)
+    nx, ny, nz = voxel_array.shape
+
+    # Array offsets paired with scene-space face planes.
+    direction_offsets = np.array([
+        [0, 1, 0],   # +v / east / scene +x
+        [0, -1, 0],  # -v / west / scene -x
+        [1, 0, 0],   # +u / north / scene +y
+        [-1, 0, 0],  # -u / south / scene -y
+        [0, 0, 1],   # +z / up
+        [0, 0, -1],  # -z / down
+    ], dtype=np.intp)
+
+    # Unit face vertices in scene coordinates (x=east/v, y=north/u, z=up).
     unit_faces = np.array([
-        # Front
-        [[0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1]],
-        # Back
-        [[0, 0, 0], [0, 1, 0], [1, 1, 0], [1, 0, 0]],
-        # Right
-        [[1, 0, 0], [1, 1, 0], [1, 1, 1], [1, 0, 1]],
-        # Left
-        [[0, 0, 0], [0, 0, 1], [0, 1, 1], [0, 1, 0]],
-        # Top
-        [[0, 1, 0], [0, 1, 1], [1, 1, 1], [1, 1, 0]],
-        # Bottom
-        [[0, 0, 0], [1, 0, 0], [1, 0, 1], [0, 0, 1]]
-    ])
+        [[1, 0, 0], [1, 1, 0], [1, 1, 1], [1, 0, 1]],  # +x / east
+        [[0, 0, 0], [0, 0, 1], [0, 1, 1], [0, 1, 0]],  # -x / west
+        [[0, 1, 0], [0, 1, 1], [1, 1, 1], [1, 1, 0]],  # +y / north
+        [[0, 0, 0], [1, 0, 0], [1, 0, 1], [0, 0, 1]],  # -y / south
+        [[0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1]],  # +z / up
+        [[0, 0, 0], [0, 1, 0], [1, 1, 0], [1, 0, 0]],  # -z / down
+    ], dtype=np.float64)
 
-    # Define face normals
-    face_normals = np.array([
-        [0, 0, 1],   # Front
-        [0, 0, -1],  # Back
-        [1, 0, 0],   # Right
-        [-1, 0, 0],  # Left
-        [0, 1, 0],   # Top
-        [0, -1, 0]   # Bottom
-    ])
+    face_normal_vectors = np.array([
+        [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1],
+    ], dtype=np.float64)
 
-    vertices = []
-    faces = []
-    face_normals_list = []
-    building_ids = []  # List to store building IDs for each face
+    # Whether to use solar/open_air boundary logic. Applies when extracting a
+    # building surface (buildings and/or windows); both share the same exterior
+    # skin, so a window's outer face is exposed and the building<->window
+    # boundary is internal (no face).
+    solar_mode = (
+        mesh_type in ('building_solar', 'open_air')
+        and bool(class_ids_set & set(BUILDING_SURFACE_CLASSES))
+    )
 
-    for x, y, z in voxel_coords:
-        # For buildings, get the building ID from the grid
-        building_id = None
-        if class_id == -3 and building_id_grid is not None:
-            building_id = building_id_grid_flipud[x, y]
-            
-        # Check each face of the current voxel
-        adjacent_coords = [
-            (x,   y,   z+1),  # Front
-            (x,   y,   z-1),  # Back
-            (x+1, y,   z),    # Right
-            (x-1, y,   z),    # Left
-            (x,   y+1, z),    # Top
-            (x,   y-1, z)     # Bottom
-        ]
+    # Collect per-direction boundary face data
+    all_face_verts = []      # list of (M, 4, 3) arrays
+    all_face_normals = []    # list of (M, 3) arrays
+    all_building_ids_list = []  # list of (M,) arrays  (only when tracking)
+    all_voxel_classes_list = []  # list of (M,) arrays  (source voxel class per face)
+    track_ids = (
+        bool(class_ids_set & set(BUILDING_SURFACE_CLASSES))
+        and building_id_grid is not None
+    )
 
-        # Only create faces where there's a transition based on mesh_type
-        for face_idx, adj_coord in enumerate(adjacent_coords):
-            try:
-                # If adj_coord is outside array bounds, it's a boundary => face is visible
-                if adj_coord[0] < 0 or adj_coord[1] < 0 or adj_coord[2] < 0:
-                    is_boundary = True
-                else:
-                    adj_value = voxel_array[adj_coord]
-                    
-                    if class_id == -3 and mesh_type in ('building_solar', 'open_air'):
-                        # Only create faces at boundaries with void (0) or trees (-2)
-                        is_boundary = (adj_value == 0 or adj_value == -2)
-                    else:
-                        # Default behavior - create faces at any class change
-                        is_boundary = (adj_value == 0 or adj_value != class_id)
-            except IndexError:
-                # Out of range => boundary
-                is_boundary = True
+    for d in range(6):
+        adj = voxel_coords + direction_offsets[d]  # (N, 3)
 
-            if is_boundary:
-                # Local face in (0..1) for x,y,z, then shift by voxel coords
-                face_verts = (unit_faces[face_idx] + np.array([x, y, z])) * meshsize
-                current_vert_count = len(vertices)
+        # Out-of-bounds mask → always a boundary
+        oob = (
+            (adj[:, 0] < 0) | (adj[:, 0] >= nx) |
+            (adj[:, 1] < 0) | (adj[:, 1] >= ny) |
+            (adj[:, 2] < 0) | (adj[:, 2] >= nz)
+        )
 
-                vertices.extend(face_verts)
-                # Convert quad to two triangles
-                faces.extend([
-                    [current_vert_count, current_vert_count + 1, current_vert_count + 2],
-                    [current_vert_count, current_vert_count + 2, current_vert_count + 3]
-                ])
-                # Add face normals for both triangles
-                face_normals_list.extend([face_normals[face_idx], face_normals[face_idx]])
-                
-                # Store building ID for both triangles if this is a building
-                if class_id == -3 and building_id_grid is not None:
-                    building_ids.extend([building_id, building_id])
+        # In-bounds: look up adjacent voxel value
+        adj_clamped = adj.copy()
+        adj_clamped[oob] = 0  # safe dummy index
+        adj_values = voxel_array[adj_clamped[:, 0], adj_clamped[:, 1], adj_clamped[:, 2]]
 
-    if not vertices:
+        if solar_mode:
+            inbound_boundary = (adj_values == 0) | (adj_values == -2)
+        else:
+            inbound_boundary = (adj_values == 0) | (~np.isin(adj_values, class_ids))
+
+        is_boundary = oob | inbound_boundary
+        # Voxels with a boundary face in this direction
+        face_coords = voxel_coords[is_boundary]  # (M, 3)
+        if len(face_coords) == 0:
+            continue
+
+        # Generate 4 vertices per face: array (u, v, z) maps to scene (x=v, y=u, z).
+        scene_coords = np.column_stack([face_coords[:, 1], face_coords[:, 0], face_coords[:, 2]])
+        verts = (unit_faces[d][np.newaxis, :, :] + scene_coords[:, np.newaxis, :]) * meshsize
+        all_face_verts.append(verts)
+
+        # Normal repeated M times
+        normals_d = np.broadcast_to(face_normal_vectors[d], (len(face_coords), 3)).copy()
+        all_face_normals.append(normals_d)
+
+        if track_ids:
+            ids = building_id_grid_uv[face_coords[:, 0], face_coords[:, 1]]
+            all_building_ids_list.append(ids)
+            src_classes = voxel_array[face_coords[:, 0], face_coords[:, 1], face_coords[:, 2]]
+            all_voxel_classes_list.append(src_classes)
+
+    if not all_face_verts:
         return None
 
-    vertices = np.array(vertices)
-    faces = np.array(faces)
-    face_normals_list = np.array(face_normals_list)
+    # Concatenate all directions
+    all_verts = np.concatenate(all_face_verts, axis=0)     # (F, 4, 3)
+    all_normals = np.concatenate(all_face_normals, axis=0)  # (F, 3)
+    n_faces_quad = all_verts.shape[0]
+
+    # Flatten vertices: (F*4, 3)
+    vertices = all_verts.reshape(-1, 3)
+
+    # Build triangle face indices: each quad → 2 triangles
+    base_idx = np.arange(n_faces_quad, dtype=np.intp) * 4  # (F,)
+    tri1 = np.column_stack([base_idx, base_idx + 1, base_idx + 2])
+    tri2 = np.column_stack([base_idx, base_idx + 2, base_idx + 3])
+    faces = np.empty((n_faces_quad * 2, 3), dtype=np.intp)
+    faces[0::2] = tri1
+    faces[1::2] = tri2
+
+    # Duplicate normals for 2 triangles per quad
+    face_normals_arr = np.empty((n_faces_quad * 2, 3), dtype=np.float64)
+    face_normals_arr[0::2] = all_normals
+    face_normals_arr[1::2] = all_normals
 
     # Create mesh
     mesh = trimesh.Trimesh(
         vertices=vertices,
         faces=faces,
-        face_normals=face_normals_list
+        face_normals=face_normals_arr,
     )
 
     # Merge vertices that are at the same position
     mesh.merge_vertices()
-    
+
     # Ensure metadata dict exists
     if not hasattr(mesh, 'metadata') or mesh.metadata is None:
         mesh.metadata = {}
 
     # Store intended per-triangle normals to avoid reliance on auto-computed normals
-    mesh.metadata['provided_face_normals'] = face_normals_list
+    mesh.metadata['provided_face_normals'] = face_normals_arr
 
     # Add building IDs as metadata for buildings
-    if class_id == -3 and building_id_grid is not None and building_ids:
-        mesh.metadata['building_id'] = np.array(building_ids)
+    if track_ids and all_building_ids_list:
+        bid_arr = np.concatenate(all_building_ids_list)   # (F,)
+        # Duplicate for 2 triangles per quad
+        bid_tris = np.empty(n_faces_quad * 2, dtype=bid_arr.dtype)
+        bid_tris[0::2] = bid_arr
+        bid_tris[1::2] = bid_arr
+        mesh.metadata['building_id'] = bid_tris
+
+    # Add per-face source voxel class (e.g. window -16 vs building -3)
+    if track_ids and all_voxel_classes_list:
+        cls_arr = np.concatenate(all_voxel_classes_list)   # (F,)
+        cls_tris = np.empty(n_faces_quad * 2, dtype=cls_arr.dtype)
+        cls_tris[0::2] = cls_arr
+        cls_tris[1::2] = cls_arr
+        mesh.metadata['face_voxel_class'] = cls_tris
 
     return mesh
 
@@ -287,18 +351,18 @@ def create_sim_surface_mesh(sim_grid, dem_grid,
     Notes
     -----
     - The function automatically creates a matplotlib colorbar figure for visualization
-    - Both input grids are flipped vertically to match the voxel_array orientation
+    - Input grids are expected in uv layout and are not flipped at this boundary
     - Each grid cell is converted to two triangles for compatibility with 3D engines
     - The mesh is positioned at dem_grid + z_offset to float above the terrain
     - Face colors are interpolated from the colormap based on sim_grid values
     """
-    # Flip arrays vertically using orientation helper
-    sim_grid_flipped = ensure_orientation(sim_grid, ORIENTATION_NORTH_UP, ORIENTATION_SOUTH_UP)
-    dem_grid_flipped = ensure_orientation(dem_grid, ORIENTATION_NORTH_UP, ORIENTATION_SOUTH_UP)
+    _require_trimesh()
+    sim_grid_uv = np.asarray(sim_grid)
+    dem_grid_uv = np.asarray(dem_grid)
 
     # Identify valid (non-NaN) values
-    valid_mask = ~np.isnan(sim_grid_flipped)
-    valid_values = sim_grid_flipped[valid_mask]
+    valid_mask = ~np.isnan(sim_grid_uv)
+    valid_values = sim_grid_uv[valid_mask]
     if valid_values.size == 0:
         return None
 
@@ -323,24 +387,27 @@ def create_sim_surface_mesh(sim_grid, dem_grid,
     face_colors = []
 
     vert_index = 0
-    nrows, ncols = sim_grid_flipped.shape
+    nu, nv = sim_grid_uv.shape
 
     # Build a quad (two triangles) for each valid cell
-    for x in range(nrows):
-        for y in range(ncols):
-            val = sim_grid_flipped[x, y]
+    for u_idx in range(nu):
+        for v_idx in range(nv):
+            val = sim_grid_uv[u_idx, v_idx]
             if np.isnan(val):
                 continue
 
             # Match voxel ground rounding: int(dem/mesh + 0.5) + 1 == int(dem/mesh + 1.5)
             # Then lower the plane by one mesh layer as requested
-            z_base = meshsize * int(dem_grid_flipped[x, y] / meshsize + 1.5) + z_offset - meshsize            
+            z_base = meshsize * int(dem_grid_uv[u_idx, v_idx] / meshsize + 1.5) + z_offset - meshsize
 
-            # 4 corners in (x,y)*meshsize
-            v0 = [ x      * meshsize,  y      * meshsize, z_base ]
-            v1 = [(x + 1) * meshsize,  y      * meshsize, z_base ]
-            v2 = [(x + 1) * meshsize, (y + 1) * meshsize, z_base ]
-            v3 = [ x      * meshsize, (y + 1) * meshsize, z_base ]
+            x0 = v_idx * meshsize
+            x1 = (v_idx + 1) * meshsize
+            y0 = u_idx * meshsize
+            y1 = (u_idx + 1) * meshsize
+            v0 = [x0, y0, z_base]
+            v1 = [x1, y0, z_base]
+            v2 = [x1, y1, z_base]
+            v3 = [x0, y1, z_base]
 
             vertices.extend([v0, v1, v2, v3])
             faces.extend([
@@ -545,6 +612,7 @@ def export_meshes(meshes, output_directory, base_filename):
     - The OBJ file combines all meshes while preserving their materials
     - File extensions are automatically added to the base filename
     """
+    _require_trimesh()
     # Export combined mesh as OBJ with materials
     combined_mesh = trimesh.util.concatenate(list(meshes.values()))
     combined_mesh.export(f"{output_directory}/{base_filename}.obj")
@@ -606,8 +674,9 @@ def split_vertices_manual(mesh):
         - Creating sharp edges in architectural models
     - Memory usage increases as vertices are duplicated
     """
+    _require_trimesh()
     new_meshes = []
-    
+
     # For each face, build a small, one-face mesh
     for face_idx, face in enumerate(mesh.faces):
         face_coords = mesh.vertices[face]

@@ -29,6 +29,7 @@ from .utils import (
     get_location_from_voxcity,
     convert_voxel_data_to_arrays,
     compute_valid_ground_vectorized,
+    compute_sun_direction,
     get_solar_positions_astral,
     load_epw_data,
 )
@@ -50,22 +51,89 @@ VOXCITY_BUILDING_CODE = -3
 def _compute_ground_k_from_voxels(voxel_data: np.ndarray) -> np.ndarray:
     """
     Compute ground surface k-level for each (i,j) cell from voxel data.
-    
+
     This finds the terrain top - the highest k where the cell below the first air
     cell is solid ground (not building). This is used for terrain-following
     height extraction in volumetric calculations.
-    
+
     Water areas (voxel classes 7, 8, 9) and building/underground cells (negative codes)
     are excluded and marked as -1.
-    
+
     Args:
         voxel_data: 3D array of voxel class codes
-        
+
     Returns:
         2D array of ground k-levels (ni, nj). -1 means no valid ground found.
     """
     _, ground_k = compute_valid_ground_vectorized(voxel_data)
     return ground_k
+
+
+def _compute_surface_k_from_voxels(voxel_data: np.ndarray) -> np.ndarray:
+    """Roof-aware extraction reference: first air/tree k above the *topmost*
+    opaque solid (terrain OR building) for each (i, j).
+
+    Mirrors :func:`_compute_ground_k_from_voxels` (which returns the first air
+    above terrain, excluding buildings) but keeps buildings as valid solid so a
+    rooftop cell resolves to ``roof_top + 1`` instead of ``-1``. Water columns
+    (codes 7/8/9) remain invalid and return -1.
+    """
+    ni, nj, nk = voxel_data.shape
+    surface_k = np.full((ni, nj), -1, dtype=np.int32)
+    # Scan top-to-bottom; the first (highest-k) air-above-solid transition is
+    # the topmost surface (the roof for building columns).
+    for k in range(nk - 1, 0, -1):
+        curr = voxel_data[:, :, k]
+        below = voxel_data[:, :, k - 1]
+        curr_is_air_or_tree = (curr == 0) | (curr == VOXCITY_TREE_CODE)
+        below_is_air_or_tree = (below == 0) | (below == VOXCITY_TREE_CODE)
+        below_is_water = (below == 7) | (below == 8) | (below == 9)
+        # opaque = terrain (positive), buildings (-3), underground codes; excludes tree (-2) and water (7-9)
+        below_is_opaque = (~below_is_air_or_tree) & (~below_is_water)
+        is_surface = curr_is_air_or_tree & below_is_opaque
+        surface_k[is_surface & (surface_k == -1)] = k
+    return surface_k
+
+
+def _compute_extraction_reference_k(
+    voxel_data: np.ndarray,
+    include_building_roofs: bool = False,
+) -> np.ndarray:
+    """Select the terrain-following or roof-aware extraction reference.
+
+    Args:
+        voxel_data: 3D array of VoxCity voxel class codes (ni, nj, nk).
+        include_building_roofs: When True, return a roof-aware reference
+            (first air above topmost opaque solid including buildings).
+            When False (default), return the terrain-following reference
+            that excludes building footprints.
+
+    Returns:
+        2D int32 array (ni, nj). -1 means no valid reference found.
+    """
+    if include_building_roofs:
+        return _compute_surface_k_from_voxels(voxel_data)
+    return _compute_ground_k_from_voxels(voxel_data)
+
+
+def _compute_volumetric_sun_direction(voxcity, azimuth_degrees: float, elevation_degrees: float):
+    """Return ``(sun_direction, cos_zenith)`` in Phase 3 uv coordinates.
+
+    Delegates to :func:`compute_sun_direction` so the volumetric path uses
+    the same azimuth-to-vector convention as the ground and building paths.
+    Reads ``rotation_angle`` from ``voxcity.extras`` when present.
+    """
+    rotation_angle = 0
+    extras = getattr(voxcity, "extras", None)
+    if isinstance(extras, dict):
+        rotation_angle = extras.get("rotation_angle", 0)
+
+    sun_dir_x, sun_dir_y, sun_dir_z, cos_zenith = compute_sun_direction(
+        azimuth_degrees,
+        elevation_degrees,
+        rotation_angle,
+    )
+    return (sun_dir_x, sun_dir_y, sun_dir_z), cos_zenith
 
 
 def get_volumetric_solar_irradiance_map(
@@ -116,7 +184,8 @@ def get_volumetric_solar_irradiance_map(
     n_azimuth = kwargs.pop('n_azimuth', 36)
     n_zenith = kwargs.pop('n_zenith', 9)
     computation_mask = kwargs.pop('computation_mask', None)
-    
+    include_building_roofs = kwargs.pop('include_building_roofs', False)
+
     # Get or create cached calculator
     calculator, domain = get_or_create_volumetric_calculator(
         voxcity,
@@ -129,29 +198,17 @@ def get_volumetric_solar_irradiance_map(
     voxel_data = voxcity.voxels.classes
     meshsize = voxcity.voxels.meta.meshsize
     ni, nj, nk = voxel_data.shape
-    
-    # Convert solar angles to direction vector
-    # Match the coordinate system used in ground-level functions:
-    # azimuth_degrees_ori: 0=North, 90=East (clockwise from North)
-    # Transform to model coordinates: 180 - azimuth_degrees_ori
-    azimuth_degrees = 180 - azimuth_degrees_ori
-    azimuth_rad = math.radians(azimuth_degrees)
-    elevation_rad = math.radians(elevation_degrees)
-    
-    cos_elev = math.cos(elevation_rad)
-    sin_elev = math.sin(elevation_rad)
-    
-    # Direction toward sun (matching ground-level function convention)
-    sun_dir_x = cos_elev * math.cos(azimuth_rad)
-    sun_dir_y = cos_elev * math.sin(azimuth_rad)
-    sun_dir_z = sin_elev
-    sun_direction = (sun_dir_x, sun_dir_y, sun_dir_z)
-    
-    cos_zenith = sin_elev  # cos(zenith) = sin(elevation)
-    
-    # Compute ground_k for terrain-following extraction
-    ground_k = _compute_ground_k_from_voxels(voxel_data)
-    
+
+    # Convert solar angles to Phase 3 uv direction vector via shared helper.
+    # sun_direction[0] = north/u, [1] = east/v, [2] = up.
+    sun_direction, cos_zenith = _compute_volumetric_sun_direction(
+        voxcity, azimuth_degrees_ori, elevation_degrees
+    )
+
+    # Extraction reference: terrain-following by default, roof-aware when
+    # include_building_roofs is requested (so rooftop zones are evaluated).
+    ground_k = _compute_extraction_reference_k(voxel_data, include_building_roofs)
+
     # Compute volumetric flux
     if with_reflections:
         # Use full reflection model
@@ -240,20 +297,15 @@ def get_volumetric_solar_irradiance_map(
                 continue
             volumetric_map[i, j] = swflux_3d[i, j, k_extract]
     
-    # Flip to match VoxCity coordinate system
-    volumetric_map = np.flipud(volumetric_map)
-    
     # Apply computation_mask if provided
     if computation_mask is not None:
         if computation_mask.shape == volumetric_map.shape:
-            flipped_mask = np.flipud(computation_mask)
-            volumetric_map = np.where(flipped_mask, volumetric_map, np.nan)
-        elif computation_mask.T.shape == volumetric_map.shape:
-            flipped_mask = np.flipud(computation_mask.T)
-            volumetric_map = np.where(flipped_mask, volumetric_map, np.nan)
+            volumetric_map = np.where(computation_mask, volumetric_map, np.nan)
         else:
-            if computation_mask.shape == volumetric_map.shape:
-                volumetric_map = np.where(computation_mask, volumetric_map, np.nan)
+            raise ValueError(
+                "computation_mask must match result shape in uv layout: "
+                f"expected {volumetric_map.shape}, got {computation_mask.shape}"
+            )
         
         if progress_report:
             n_masked = np.sum(np.isnan(volumetric_map))
@@ -266,7 +318,7 @@ def get_volumetric_solar_irradiance_map(
         vmax = kwargs.get('vmax', max(float(np.nanmax(volumetric_map)), 1.0))
         try:
             import matplotlib.pyplot as plt
-            cmap = plt.cm.get_cmap(colormap).copy()
+            cmap = plt.get_cmap(colormap).copy()
             cmap.set_bad(color='lightgray')
             plt.figure(figsize=(10, 8))
             plt.imshow(volumetric_map, origin='lower', cmap=cmap, vmin=vmin, vmax=vmax)
@@ -315,6 +367,8 @@ def get_cumulative_volumetric_solar_irradiance(
         **kwargs: Additional parameters:
             - start_time (str): Start time 'MM-DD HH:MM:SS' (default: '01-01 05:00:00')
             - end_time (str): End time 'MM-DD HH:MM:SS' (default: '01-01 20:00:00')
+            - daily_start_hour (int): Optional inclusive hour-of-day lower bound (0-23)
+            - daily_end_hour (int): Optional inclusive hour-of-day upper bound (0-23)
             - use_sky_patches (bool): Use sky patch optimization (default: True)
             - sky_discretization (str): 'tregenza', 'reinhart', 'uniform', 'fibonacci'
             - computation_mask (np.ndarray): Optional 2D boolean mask of shape (nx, ny).
@@ -330,12 +384,15 @@ def get_cumulative_volumetric_solar_irradiance(
     progress_report = kwargs.pop('progress_report', False)
     start_time = kwargs.pop('start_time', '01-01 05:00:00')
     end_time = kwargs.pop('end_time', '01-01 20:00:00')
+    daily_start_hour = kwargs.pop('daily_start_hour', None)
+    daily_end_hour = kwargs.pop('daily_end_hour', None)
     use_sky_patches = kwargs.pop('use_sky_patches', True)
     sky_discretization = kwargs.pop('sky_discretization', 'tregenza')
     n_azimuth = kwargs.pop('n_azimuth', 36)
     n_zenith = kwargs.pop('n_zenith', 9)
     computation_mask = kwargs.pop('computation_mask', None)
-    
+    include_building_roofs = kwargs.pop('include_building_roofs', False)
+
     if df.empty:
         raise ValueError("No data in EPW dataframe.")
     
@@ -358,6 +415,16 @@ def get_cumulative_volumetric_solar_irradiance(
         df_period = df[(df['hour_of_year'] >= start_hour) & (df['hour_of_year'] <= end_hour)]
     else:
         df_period = df[(df['hour_of_year'] >= start_hour) | (df['hour_of_year'] <= end_hour)]
+    
+    # Optional daily hour-of-day window (crossed with the date range above).
+    # Mirrors filter_df_to_period in integration/utils.py; applied on the local
+    # naive index before UTC conversion.
+    if daily_start_hour is not None and daily_end_hour is not None:
+        hod = df_period.index.hour
+        if daily_start_hour <= daily_end_hour:
+            df_period = df_period[(hod >= daily_start_hour) & (hod <= daily_end_hour)]
+        else:  # wraparound, mirrors the continuous-span branch above
+            df_period = df_period[(hod >= daily_start_hour) | (hod <= daily_end_hour)]
     
     if df_period.empty:
         raise ValueError("No EPW data in the specified period.")
@@ -396,19 +463,20 @@ def get_cumulative_volumetric_solar_irradiance(
     # Initialize cumulative map
     time_step_hours = kwargs.get('time_step_hours', 1.0)
     
-    # Get radiation model for reflections if needed
+    # Extraction reference: terrain-following by default, roof-aware when
+    # include_building_roofs is requested. The reflection model (when enabled)
+    # uses its own internal ground_k; only the extraction slice reference is
+    # roof-aware here.
     model = None
-    ground_k = None
     if with_reflections:
         n_reflection_steps = kwargs.pop('n_reflection_steps', 2)
-        model, valid_ground, ground_k = get_or_create_radiation_model(
+        model, valid_ground, _model_ground_k = get_or_create_radiation_model(
             voxcity,
             n_reflection_steps=n_reflection_steps,
             progress_report=progress_report,
             **kwargs
         )
-    else:
-        ground_k = _compute_ground_k_from_voxels(voxel_data)
+    ground_k = _compute_extraction_reference_k(voxel_data, include_building_roofs)
     
     # Initialize GPU-side cumulative accumulation
     calculator.init_cumulative_accumulation(
@@ -502,24 +570,18 @@ def get_cumulative_volumetric_solar_irradiance(
             patch_dni = cumulative_dni[patch_idx]
             patch_dir = directions[patch_idx]
             
-            # Convert patch direction to azimuth/elevation
+            # Convert patch direction to azimuth/elevation.
+            # sky.py generates patch dirs as (east, north, up), so
+            # atan2(patch_dir[0], patch_dir[1]) gives 0=North/90=East azimuth.
             patch_azimuth_ori = math.degrees(math.atan2(patch_dir[0], patch_dir[1]))
             if patch_azimuth_ori < 0:
                 patch_azimuth_ori += 360
             patch_elevation = math.degrees(math.asin(patch_dir[2]))
-            
-            # Apply same coordinate transform as ground-level functions
-            patch_azimuth = 180 - patch_azimuth_ori
-            azimuth_rad = math.radians(patch_azimuth)
-            elevation_rad = math.radians(patch_elevation)
-            cos_elev = math.cos(elevation_rad)
-            sin_elev = math.sin(elevation_rad)
-            
-            cos_zenith = sin_elev
-            sun_dir_x = cos_elev * math.cos(azimuth_rad)
-            sun_dir_y = cos_elev * math.sin(azimuth_rad)
-            sun_dir_z = sin_elev
-            sun_direction = (sun_dir_x, sun_dir_y, sun_dir_z)
+
+            # Convert to Phase 3 uv direction via shared helper.
+            sun_direction, cos_zenith = _compute_volumetric_sun_direction(
+                voxcity, patch_azimuth_ori, patch_elevation
+            )
             
             if with_reflections and model is not None:
                 model.solar_calc.cos_zenith[None] = cos_zenith
@@ -576,19 +638,10 @@ def get_cumulative_volumetric_solar_irradiance(
             
             if dni <= 0 and dhi <= 0:
                 continue
-            
-            azimuth_degrees = 180 - az
-            azimuth_rad = math.radians(azimuth_degrees)
-            elevation_rad = math.radians(elev)
-            cos_elev = math.cos(elevation_rad)
-            sin_elev = math.sin(elevation_rad)
-            
-            sun_dir_x = cos_elev * math.cos(azimuth_rad)
-            sun_dir_y = cos_elev * math.sin(azimuth_rad)
-            sun_dir_z = sin_elev
-            sun_direction = (sun_dir_x, sun_dir_y, sun_dir_z)
-            cos_zenith = sin_elev
-            
+
+            # Convert to Phase 3 uv direction via shared helper.
+            sun_direction, cos_zenith = _compute_volumetric_sun_direction(voxcity, az, elev)
+
             if with_reflections and model is not None:
                 model.solar_calc.cos_zenith[None] = cos_zenith
                 model.solar_calc.sun_direction[None] = [sun_direction[0], sun_direction[1], sun_direction[2]]
@@ -634,20 +687,15 @@ def get_cumulative_volumetric_solar_irradiance(
     # Get final cumulative map from GPU with NaN masking
     cumulative_map = calculator.finalize_cumulative_map(apply_nan_mask=True)
     
-    # Flip to match VoxCity coordinate system
-    cumulative_map = np.flipud(cumulative_map)
-    
     # Apply computation_mask if provided
     if computation_mask is not None:
         if computation_mask.shape == cumulative_map.shape:
-            flipped_mask = np.flipud(computation_mask)
-            cumulative_map = np.where(flipped_mask, cumulative_map, np.nan)
-        elif computation_mask.T.shape == cumulative_map.shape:
-            flipped_mask = np.flipud(computation_mask.T)
-            cumulative_map = np.where(flipped_mask, cumulative_map, np.nan)
+            cumulative_map = np.where(computation_mask, cumulative_map, np.nan)
         else:
-            if computation_mask.shape == cumulative_map.shape:
-                cumulative_map = np.where(computation_mask, cumulative_map, np.nan)
+            raise ValueError(
+                "computation_mask must match result shape in uv layout: "
+                f"expected {cumulative_map.shape}, got {computation_mask.shape}"
+            )
         
         if progress_report:
             n_masked = np.sum(np.isnan(cumulative_map))
@@ -660,7 +708,7 @@ def get_cumulative_volumetric_solar_irradiance(
         vmax = kwargs.get('vmax', max(float(np.nanmax(cumulative_map)), 1.0))
         try:
             import matplotlib.pyplot as plt
-            cmap = plt.cm.get_cmap(colormap).copy()
+            cmap = plt.get_cmap(colormap).copy()
             cmap.set_bad(color='lightgray')
             plt.figure(figsize=(10, 8))
             plt.imshow(cumulative_map, origin='lower', cmap=cmap, vmin=vmin, vmax=vmax)

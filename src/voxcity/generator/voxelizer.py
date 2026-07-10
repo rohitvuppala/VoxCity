@@ -1,5 +1,8 @@
 import numpy as np
 from typing import Optional
+from ..utils.logging import get_logger
+
+_logger = get_logger(__name__)
 
 try:
     from numba import jit, prange
@@ -7,7 +10,7 @@ try:
     NUMBA_AVAILABLE = True
 except ImportError:  # pragma: no cover - optional accel
     NUMBA_AVAILABLE = False
-    print("Numba not available. Using optimized version without JIT compilation.")
+    _logger.info("Numba not available. Using optimized version without JIT compilation.")
 
     def jit(*args, **kwargs):
         def decorator(func):
@@ -20,7 +23,6 @@ from ..geoprocessor.raster import (
     group_and_label_cells,
     process_grid,
 )
-from ..utils.orientation import ensure_orientation, ORIENTATION_NORTH_UP, ORIENTATION_SOUTH_UP
 from ..utils.lc import convert_land_cover
 from ..utils.classes import VOXEL_CODE_DESCRIPTIONS, LAND_COVER_DESCRIPTIONS
 
@@ -88,40 +90,34 @@ def _voxelize_kernel(
 
 def _flatten_building_segments(building_min_height_grid: np.ndarray, voxel_size: float):
     rows, cols = building_min_height_grid.shape
-    counts = np.zeros((rows, cols), dtype=np.int32)
-    # First pass: count segments per cell
-    for i in range(rows):
-        for j in range(cols):
-            cell = building_min_height_grid[i, j]
-            n = 0
-            if isinstance(cell, list):
-                n = len(cell)
-            counts[i, j] = np.int32(n)
+    flat = building_min_height_grid.ravel()
 
-    # Prefix sum to compute offsets
-    offsets = np.zeros((rows, cols), dtype=np.int32)
-    total = 0
-    for i in range(rows):
-        for j in range(cols):
-            offsets[i, j] = total
-            total += int(counts[i, j])
+    # Vectorised count: number of segments per cell
+    counts_flat = np.array(
+        [len(c) if isinstance(c, list) else 0 for c in flat],
+        dtype=np.int32,
+    )
+    counts = counts_flat.reshape(rows, cols)
+    total = int(counts_flat.sum())
 
-    seg_starts = np.zeros(total, dtype=np.int32)
-    seg_ends = np.zeros(total, dtype=np.int32)
+    # Compute offsets via cumulative sum (no nested loop)
+    cum = np.empty(len(counts_flat) + 1, dtype=np.int32)
+    cum[0] = 0
+    np.cumsum(counts_flat, out=cum[1:])
+    offsets = cum[:-1].reshape(rows, cols)
 
-    # Second pass: fill flattened arrays
-    for i in range(rows):
-        for j in range(cols):
-            base = offsets[i, j]
-            n = counts[i, j]
-            if n == 0:
-                continue
-            cell = building_min_height_grid[i, j]
-            for k in range(int(n)):
-                mh = cell[k][0]
-                mx = cell[k][1]
-                seg_starts[base + k] = int(mh / voxel_size + 0.5)
-                seg_ends[base + k] = int(mx / voxel_size + 0.5)
+    seg_starts = np.empty(total, dtype=np.int32)
+    seg_ends = np.empty(total, dtype=np.int32)
+
+    # Single pass: fill flattened arrays (only visit non-empty cells)
+    inv_vs = 1.0 / voxel_size
+    nz_indices = np.nonzero(counts_flat)[0]
+    for idx in nz_indices:
+        cell = flat[idx]
+        base = cum[idx]
+        for k, seg in enumerate(cell):
+            seg_starts[base + k] = int(seg[0] * inv_vs + 0.5)
+            seg_ends[base + k] = int(seg[1] * inv_vs + 0.5)
 
     return seg_starts, seg_ends, offsets, counts
 
@@ -145,7 +141,7 @@ class Voxelizer:
         try:
             bytes_per_elem = np.dtype(self.voxel_dtype).itemsize
             est_mb = rows * cols * max_height * bytes_per_elem / (1024 ** 2)
-            print(f"Voxel grid shape: ({rows}, {cols}, {max_height}), dtype: {self.voxel_dtype}, ~{est_mb:.1f} MB")
+            _logger.info("Voxel grid shape: (%d, %d, %d), dtype: %s, ~%.1f MB", rows, cols, max_height, self.voxel_dtype, est_mb)
             if (self.max_voxel_ram_mb is not None) and (est_mb > self.max_voxel_ram_mb):
                 raise MemoryError(
                     f"Estimated voxel grid memory {est_mb:.1f} MB exceeds limit {self.max_voxel_ram_mb} MB. Increase mesh size or restrict ROI."
@@ -170,53 +166,25 @@ class Voxelizer:
         canopy_bottom_height_grid_ori: Optional[np.ndarray] = None,
         **kwargs,
     ) -> np.ndarray:
-        print("Generating 3D voxel data")
+        _logger.info("Generating 3D voxel data")
         
-        # Print class definitions if requested
+        # Log class definitions if requested
         if kwargs.get("print_class_info", True):
-            print(VOXEL_CODE_DESCRIPTIONS)
-            print(LAND_COVER_DESCRIPTIONS)
+            _logger.info(VOXEL_CODE_DESCRIPTIONS)
+            _logger.info(LAND_COVER_DESCRIPTIONS)
 
         land_cover_grid_converted = self._convert_land_cover(land_cover_grid_ori)
 
-        building_height_grid = ensure_orientation(
-            np.nan_to_num(building_height_grid_ori, nan=10.0),
-            ORIENTATION_NORTH_UP,
-            ORIENTATION_SOUTH_UP,
-        )
-        building_min_height_grid = ensure_orientation(
-            replace_nan_in_nested(building_min_height_grid_ori),
-            ORIENTATION_NORTH_UP,
-            ORIENTATION_SOUTH_UP,
-        )
-        building_id_grid = ensure_orientation(
-            building_id_grid_ori,
-            ORIENTATION_NORTH_UP,
-            ORIENTATION_SOUTH_UP,
-        )
-        land_cover_grid = ensure_orientation(
-            land_cover_grid_converted.copy(),
-            ORIENTATION_NORTH_UP,
-            ORIENTATION_SOUTH_UP,
-        )
-        dem_grid = ensure_orientation(
-            dem_grid_ori.copy(),
-            ORIENTATION_NORTH_UP,
-            ORIENTATION_SOUTH_UP,
-        ) - np.min(dem_grid_ori)
-        dem_grid = process_grid(building_id_grid, dem_grid)
-        tree_grid = ensure_orientation(
-            tree_grid_ori.copy(),
-            ORIENTATION_NORTH_UP,
-            ORIENTATION_SOUTH_UP,
-        )
-        canopy_bottom_grid = None
-        if canopy_bottom_height_grid_ori is not None:
-            canopy_bottom_grid = ensure_orientation(
-                canopy_bottom_height_grid_ori.copy(),
-                ORIENTATION_NORTH_UP,
-                ORIENTATION_SOUTH_UP,
-            )
+        # Grids arrive in uv_m layout (i=u_vec, j=v_vec) — no flip needed.
+        building_height_grid     = np.nan_to_num(building_height_grid_ori, nan=10.0)
+        building_min_height_grid = replace_nan_in_nested(building_min_height_grid_ori)
+        building_id_grid         = building_id_grid_ori
+        land_cover_grid          = land_cover_grid_converted.copy()
+        dem_grid                 = dem_grid_ori.copy() - np.min(dem_grid_ori)
+        dem_grid                 = process_grid(building_id_grid, dem_grid)
+        tree_grid                = tree_grid_ori.copy()
+        canopy_bottom_grid       = (canopy_bottom_height_grid_ori.copy()
+                                    if canopy_bottom_height_grid_ori is not None else None)
 
         assert building_height_grid.shape == land_cover_grid.shape == dem_grid.shape == tree_grid.shape, "Input grids must have the same shape"
         rows, cols = building_height_grid.shape
@@ -286,10 +254,10 @@ class Voxelizer:
         layered_interval: Optional[int] = None,
         print_class_info: bool = True,
     ):
-        print("Generating 3D voxel data")
+        _logger.info("Generating 3D voxel data")
         if print_class_info:
-            print(VOXEL_CODE_DESCRIPTIONS)
-            print(LAND_COVER_DESCRIPTIONS)
+            _logger.info(VOXEL_CODE_DESCRIPTIONS)
+            _logger.info(LAND_COVER_DESCRIPTIONS)
 
         if self.land_cover_source == 'OpenStreetMap':
             # OpenStreetMap uses Standard classification, just shift to 1-based
@@ -298,34 +266,13 @@ class Voxelizer:
             # All other sources need remapping to standard indices
             land_cover_grid_converted = convert_land_cover(land_cover_grid_ori, land_cover_source=self.land_cover_source)
 
-        building_height_grid = ensure_orientation(
-            building_height_grid_ori.copy(),
-            ORIENTATION_NORTH_UP,
-            ORIENTATION_SOUTH_UP,
-        )
-        land_cover_grid = ensure_orientation(
-            land_cover_grid_converted.copy(),
-            ORIENTATION_NORTH_UP,
-            ORIENTATION_SOUTH_UP,
-        )
-        dem_grid = ensure_orientation(
-            dem_grid_ori.copy(),
-            ORIENTATION_NORTH_UP,
-            ORIENTATION_SOUTH_UP,
-        ) - np.min(dem_grid_ori)
-        building_nr_grid = group_and_label_cells(
-            ensure_orientation(
-                building_height_grid_ori.copy(),
-                ORIENTATION_NORTH_UP,
-                ORIENTATION_SOUTH_UP,
-            )
-        )
-        dem_grid = process_grid(building_nr_grid, dem_grid)
-        tree_grid = ensure_orientation(
-            tree_grid_ori.copy(),
-            ORIENTATION_NORTH_UP,
-            ORIENTATION_SOUTH_UP,
-        )
+        # Grids arrive in uv_m layout — no flip needed.
+        building_height_grid = building_height_grid_ori.copy()
+        land_cover_grid      = land_cover_grid_converted.copy()
+        dem_grid             = dem_grid_ori.copy() - np.min(dem_grid_ori)
+        building_nr_grid     = group_and_label_cells(building_height_grid_ori.copy())
+        dem_grid             = process_grid(building_nr_grid, dem_grid)
+        tree_grid            = tree_grid_ori.copy()
 
         assert building_height_grid.shape == land_cover_grid.shape == dem_grid.shape == tree_grid.shape, "Input grids must have the same shape"
         rows, cols = building_height_grid.shape

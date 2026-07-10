@@ -4,13 +4,13 @@ import matplotlib.patches as mpatches
 from numba import njit, prange
 
 from ...geoprocessor.selection import find_building_containing_point, get_buildings_in_drawn_polygon
-from ...geoprocessor.mesh import create_voxel_mesh
+from ...geoprocessor.mesh import create_voxel_mesh, BUILDING_SURFACE_CLASSES
 from ...exporter.obj import grid_to_obj, export_obj
 
 
 def mark_building_by_id(voxcity_grid_ori, building_id_grid_ori, ids, mark):
     voxcity_grid = voxcity_grid_ori.copy()
-    building_id_grid = np.flipud(building_id_grid_ori.copy())
+    building_id_grid = building_id_grid_ori  # uv_m layout, no flip needed
     positions = np.where(np.isin(building_id_grid, ids))
     for i in range(len(positions[0])):
         x, y = positions[0][i], positions[1][i]
@@ -96,40 +96,58 @@ def compute_visibility_to_all_landmarks(observer_location, landmark_positions, v
 
 
 @njit(parallel=True)
-def compute_visibility_map(voxel_data, landmark_positions, opaque_values, view_height_voxel):
+def compute_visibility_map(voxel_data, landmark_positions, opaque_values, view_height_voxel, include_building_roofs=False):
     nx, ny, nz = voxel_data.shape
     visibility_map = np.full((nx, ny), np.nan)
     for x in prange(nx):
         for y in range(ny):
             found_observer = False
-            for z in range(1, nz):
-                if voxel_data[x, y, z] == 0 and voxel_data[x, y, z - 1] != 0:
-                    if (voxel_data[x, y, z - 1] in (7, 8, 9)) or (voxel_data[x, y, z - 1] < 0):
-                        visibility_map[x, y] = np.nan
-                        found_observer = True
-                        break
-                    else:
-                        observer_location = np.array([x, y, z+view_height_voxel], dtype=np.float64)
+            if include_building_roofs:
+                # Topmost walkable surface: scan top-to-bottom.
+                for z in range(nz - 1, 0, -1):
+                    if voxel_data[x, y, z] == 0 and voxel_data[x, y, z - 1] != 0:
+                        below = voxel_data[x, y, z - 1]
+                        water = below in (7, 8, 9)
+                        bad_neg = (below < 0) and (below != -3)
+                        if water or bad_neg:
+                            continue
+                        observer_location = np.array([x, y, z + view_height_voxel], dtype=np.float64)
                         visible = compute_visibility_to_all_landmarks(observer_location, landmark_positions, voxel_data, opaque_values)
                         visibility_map[x, y] = visible
                         found_observer = True
                         break
+            else:
+                # First walkable surface from bottom (original behaviour).
+                for z in range(1, nz):
+                    if voxel_data[x, y, z] == 0 and voxel_data[x, y, z - 1] != 0:
+                        below = voxel_data[x, y, z - 1]
+                        roof_ok = include_building_roofs and (below == -3)
+                        if ((below in (7, 8, 9)) or (below < 0)) and not roof_ok:
+                            visibility_map[x, y] = np.nan
+                            found_observer = True
+                            break
+                        else:
+                            observer_location = np.array([x, y, z + view_height_voxel], dtype=np.float64)
+                            visible = compute_visibility_to_all_landmarks(observer_location, landmark_positions, voxel_data, opaque_values)
+                            visibility_map[x, y] = visible
+                            found_observer = True
+                            break
             if not found_observer:
                 visibility_map[x, y] = np.nan
     return visibility_map
 
 
-def compute_landmark_visibility(voxel_data, target_value=-30, view_height_voxel=0, colormap='viridis'):
+def compute_landmark_visibility(voxel_data, target_value=-30, view_height_voxel=0, colormap='viridis', include_building_roofs=False):
     landmark_positions = np.argwhere(voxel_data == target_value)
     if landmark_positions.shape[0] == 0:
         raise ValueError(f"No landmark with value {target_value} found in the voxel data.")
     unique_values = np.unique(voxel_data)
     opaque_values = np.array([v for v in unique_values if v != 0 and v != target_value], dtype=np.int32)
-    visibility_map = compute_visibility_map(voxel_data, landmark_positions, opaque_values, view_height_voxel)
-    cmap = plt.cm.get_cmap(colormap, 2).copy()
+    visibility_map = compute_visibility_map(voxel_data, landmark_positions, opaque_values, view_height_voxel, include_building_roofs)
+    cmap = plt.get_cmap(colormap, 2).copy()
     cmap.set_bad(color='lightgray')
     plt.figure(figsize=(10, 8))
-    plt.imshow(np.flipud(visibility_map), origin='lower', cmap=cmap, vmin=0, vmax=1)
+    plt.imshow(visibility_map, origin='lower', cmap=cmap, vmin=0, vmax=1)
     visible_patch = mpatches.Patch(color=cmap(1.0), label='Visible (1)')
     not_visible_patch = mpatches.Patch(color=cmap(0.0), label='Not Visible (0)')
     plt.legend(handles=[visible_patch, not_visible_patch], 
@@ -137,7 +155,7 @@ def compute_landmark_visibility(voxel_data, target_value=-30, view_height_voxel=
             bbox_to_anchor=(1.0, 0.5))
     plt.axis('off')
     plt.show()
-    return np.flipud(visibility_map)
+    return visibility_map  # already in uv_m layout
 
 
 def get_landmark_visibility_map(voxcity, building_gdf=None, **kwargs):
@@ -151,6 +169,7 @@ def get_landmark_visibility_map(voxcity, building_gdf=None, **kwargs):
     view_point_height = kwargs.get("view_point_height", 1.5)
     view_height_voxel = int(view_point_height / meshsize)
     colormap = kwargs.get("colormap", 'viridis')
+    include_building_roofs = kwargs.get("include_building_roofs", False)
     landmark_ids = kwargs.get('landmark_building_ids', None)
     landmark_polygon = kwargs.get('landmark_polygon', None)
     if landmark_ids is None:
@@ -171,7 +190,10 @@ def get_landmark_visibility_map(voxcity, building_gdf=None, **kwargs):
             landmark_ids = find_building_containing_point(building_gdf, target_point)
     target_value = -30
     voxcity_grid = mark_building_by_id(voxcity_grid_ori, building_id_grid, landmark_ids, target_value)
-    landmark_vis_map = compute_landmark_visibility(voxcity_grid, target_value=target_value, view_height_voxel=view_height_voxel, colormap=colormap)
+    landmark_vis_map = compute_landmark_visibility(
+        voxcity_grid, target_value=target_value, view_height_voxel=view_height_voxel,
+        colormap=colormap, include_building_roofs=include_building_roofs
+    )
     obj_export = kwargs.get("obj_export")
     if obj_export == True:
         dem_grid = kwargs.get("dem_grid", voxcity.dem.elevation if voxcity.dem else np.zeros_like(landmark_vis_map))
@@ -309,7 +331,7 @@ def get_surface_landmark_visibility(voxcity, building_gdf=None, **kwargs):
             center_lat = (min(lats) + max(lats)) / 2
             target_point = (center_lon, center_lat)
             landmark_ids = find_building_containing_point(building_gdf, target_point)
-    building_class_id = kwargs.get("building_class_id", -3)
+    building_class_id = kwargs.get("building_class_id", BUILDING_SURFACE_CLASSES)
     landmark_value = -30
     tree_k = kwargs.get("tree_k", 0.6)
     tree_lad = kwargs.get("tree_lad", 1.0)
@@ -376,7 +398,7 @@ def get_surface_landmark_visibility(voxcity, building_gdf=None, **kwargs):
         output_file_name = kwargs.get("output_file_name", "surface_landmark_visibility")
         os.makedirs(output_dir, exist_ok=True)
         try:
-            cmap = plt.cm.get_cmap(colormap)
+            cmap = plt.get_cmap(colormap)
             face_colors = np.zeros((len(visibility_values), 4))
             for i, val in enumerate(visibility_values):
                 if np.isnan(val):

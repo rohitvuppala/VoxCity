@@ -23,6 +23,7 @@ API Compatibility:
 """
 
 import numpy as np
+import taichi as ti
 from typing import Dict, Optional, Tuple, Union, List
 from dataclasses import dataclass
 import math
@@ -31,6 +32,21 @@ from ..domain import Domain
 from .view import ViewCalculator, SurfaceViewFactorCalculator
 from .landmark import LandmarkVisibilityCalculator, SurfaceLandmarkVisibilityCalculator
 from .landmark import mark_building_by_id
+from .workspace import (
+    SurfaceViewWorkspace,
+    SurfaceViewWorkspaceKey,
+    ViewWorkspace,
+    ViewWorkspaceKey,
+)
+import importlib as _importlib
+# Use importlib to get the actual init_taichi MODULE (not the function that
+# voxcity.simulator_gpu.__init__.py re-exports under the same name).
+_init_taichi_module = _importlib.import_module("voxcity.simulator_gpu.init_taichi")
+from voxcity.simulator.common.coordinates import (
+    scene_points_to_uv_domain,
+    scene_vectors_to_uv_domain,
+)
+from voxcity.geoprocessor.surface_meta import resolve_target_face_mask
 
 
 # VoxCity voxel class codes
@@ -60,6 +76,15 @@ class _CachedDomain:
 
 # Module-level cache for Domain
 _domain_cache: Optional[_CachedDomain] = None
+
+# Module-level cache for ViewWorkspace instances (keyed by ViewWorkspaceKey).
+# Taichi fields cannot be freed without ti.reset(), so we never evict entries.
+# The cache is cleared together with _domain_cache.
+_view_workspace_cache: Dict[ViewWorkspaceKey, ViewWorkspace] = {}
+_MAX_VIEW_WORKSPACES = 8
+
+_surface_view_workspace_cache: Dict[SurfaceViewWorkspaceKey, SurfaceViewWorkspace] = {}
+_MAX_SURFACE_VIEW_WORKSPACES = 8
 
 
 def _get_or_create_domain(
@@ -95,11 +120,15 @@ def _get_or_create_domain(
     # If we already have a cached domain with different dimensions,
     # we need to reset Taichi to free the old fields
     if _domain_cache is not None and _domain_cache.shape != shape:
-        import taichi as ti
         try:
             ti.reset()
         except Exception:
             pass  # Ignore reset errors
+        # Clear the init tracking flag so ti.init() will be called again
+        _init_taichi_module.reset()
+        _view_workspace_cache.clear()
+        _surface_view_workspace_cache.clear()
+        _init_taichi_module.init_taichi(arch="cuda", honor_env=False)
     
     domain = Domain(
         nx=nx, ny=ny, nz=nz,
@@ -116,9 +145,11 @@ def _get_or_create_domain(
 
 
 def clear_visibility_cache():
-    """Clear the cached Domain to free GPU memory."""
-    global _domain_cache
+    """Clear the cached Domain and workspace fields."""
+    global _domain_cache, _view_workspace_cache, _surface_view_workspace_cache
     _domain_cache = None
+    _view_workspace_cache.clear()
+    _surface_view_workspace_cache.clear()
 
 
 def reset_visibility_taichi_cache():
@@ -132,20 +163,137 @@ def reset_visibility_taichi_cache():
     After calling this, the next visibility calculation will create fresh
     Taichi fields.
     """
-    global _domain_cache
+    global _domain_cache, _view_workspace_cache, _surface_view_workspace_cache
     _domain_cache = None
-    
-    import taichi as ti
-    try:
-        ti.reset()
-        # Reinitialize Taichi after reset
-        ti.init(arch=ti.cuda, default_fp=ti.f32, default_ip=ti.i32)
-    except Exception:
-        try:
-            # Fallback to CPU if CUDA fails
-            ti.init(arch=ti.cpu, default_fp=ti.f32, default_ip=ti.i32)
-        except Exception:
-            pass  # Ignore if already initialized
+    _view_workspace_cache.clear()
+    _surface_view_workspace_cache.clear()
+
+    ti.reset()
+    _init_taichi_module.reset()
+    _init_taichi_module.init_taichi(arch="cuda", honor_env=False)
+
+
+def _get_or_create_view_workspace(
+    *,
+    nx: int,
+    ny: int,
+    nz: int,
+    meshsize: float,
+    n_azimuth: int,
+    n_elevation: int,
+    ray_sampling: str,
+    n_rays: Optional[int],
+    elevation_min_degrees: float,
+    elevation_max_degrees: float,
+) -> ViewWorkspace:
+    """Return a cached ``ViewWorkspace`` for this ray/grid configuration.
+
+    Creates a new workspace (allocating Taichi fields) only when no matching
+    entry exists in the cache.  Raises ``RuntimeError`` if the cache would
+    exceed ``_MAX_VIEW_WORKSPACES`` — this prevents unbounded GPU memory
+    growth without silently evicting live fields.
+    """
+    global _view_workspace_cache
+
+    key = ViewWorkspaceKey(
+        shape=(int(nx), int(ny), int(nz)),
+        meshsize=float(meshsize),
+        n_azimuth=int(n_azimuth),
+        n_elevation=int(n_elevation),
+        ray_sampling=str(ray_sampling).lower(),
+        n_rays=None if n_rays is None else int(n_rays),
+        elevation_min_degrees=float(elevation_min_degrees),
+        elevation_max_degrees=float(elevation_max_degrees),
+    )
+    cached = _view_workspace_cache.get(key)
+    if cached is not None:
+        return cached
+
+    if len(_view_workspace_cache) >= _MAX_VIEW_WORKSPACES:
+        raise RuntimeError(
+            "Too many visibility workspace configurations in one Taichi runtime. "
+            "Call reset_visibility_taichi_cache() before switching to more "
+            "visibility configurations."
+        )
+
+    workspace = ViewWorkspace(
+        key=key,
+        nx=nx,
+        ny=ny,
+        nz=nz,
+        n_azimuth=n_azimuth,
+        n_elevation=n_elevation,
+        ray_sampling=ray_sampling,
+        n_rays=n_rays,
+        elevation_min_degrees=elevation_min_degrees,
+        elevation_max_degrees=elevation_max_degrees,
+    )
+    _view_workspace_cache[key] = workspace
+    return workspace
+
+
+def _surface_face_capacity(n_faces: int) -> int:
+    """Round a face count up to a coarse bucket.
+
+    Optimization candidates produce open-air building meshes whose exact face
+    count varies (trees cover/uncover faces). Bucketing the capacity lets all
+    candidates reuse one workspace allocation instead of exhausting the cache.
+    """
+    n = max(int(n_faces), 1)
+    cap = 1024
+    while cap < n:
+        cap *= 2
+    return cap
+
+
+def _get_or_create_surface_view_workspace(
+    *,
+    nx: int,
+    ny: int,
+    nz: int,
+    meshsize: float,
+    n_faces: int,
+    n_azimuth: int,
+    n_elevation: int,
+    ray_sampling: str,
+    n_rays: Optional[int],
+) -> SurfaceViewWorkspace:
+    global _surface_view_workspace_cache
+
+    face_capacity = _surface_face_capacity(n_faces)
+    key = SurfaceViewWorkspaceKey(
+        shape=(int(nx), int(ny), int(nz)),
+        meshsize=float(meshsize),
+        face_capacity=int(face_capacity),
+        n_azimuth=int(n_azimuth),
+        n_elevation=int(n_elevation),
+        ray_sampling=str(ray_sampling).lower(),
+        n_rays=None if n_rays is None else int(n_rays),
+    )
+    cached = _surface_view_workspace_cache.get(key)
+    if cached is not None:
+        return cached
+
+    if len(_surface_view_workspace_cache) >= _MAX_SURFACE_VIEW_WORKSPACES:
+        raise RuntimeError(
+            "Too many surface visibility workspace configurations in one Taichi runtime. "
+            "Call reset_visibility_taichi_cache() before switching to more surface "
+            "visibility configurations."
+        )
+
+    workspace = SurfaceViewWorkspace(
+        key=key,
+        nx=nx,
+        ny=ny,
+        nz=nz,
+        face_capacity=face_capacity,
+        n_azimuth=n_azimuth,
+        n_elevation=n_elevation,
+        ray_sampling=ray_sampling,
+        n_rays=n_rays,
+    )
+    _surface_view_workspace_cache[key] = workspace
+    return workspace
 
 
 def create_domain_from_voxcity(voxcity) -> Domain:
@@ -186,6 +334,8 @@ def get_view_index_gpu(
     tree_k: float = 0.5,
     tree_lad: float = 1.0,
     show_plot: bool = False,
+    computation_mask: np.ndarray = None,
+    include_building_roofs: bool = False,
     **kwargs
 ) -> np.ndarray:
     """
@@ -220,6 +370,20 @@ def get_view_index_gpu(
     
     # Get or create cached domain to avoid Taichi memory issues
     domain = _get_or_create_domain(nx, ny, nz, meshsize)
+
+    # Get or create a cached workspace (reuses GPU fields across calls)
+    workspace = _get_or_create_view_workspace(
+        nx=nx,
+        ny=ny,
+        nz=nz,
+        meshsize=meshsize,
+        n_azimuth=n_azimuth,
+        n_elevation=n_elevation,
+        ray_sampling=ray_sampling,
+        n_rays=n_rays,
+        elevation_min_degrees=elevation_min_degrees,
+        elevation_max_degrees=elevation_max_degrees,
+    )
     
     # Create calculator
     calc = ViewCalculator(
@@ -240,7 +404,10 @@ def get_view_index_gpu(
         elevation_min_degrees=elevation_min_degrees,
         elevation_max_degrees=elevation_max_degrees,
         tree_k=tree_k,
-        tree_lad=tree_lad
+        tree_lad=tree_lad,
+        workspace=workspace,
+        computation_mask=computation_mask,
+        include_building_roofs=include_building_roofs,
     )
     
     # Note: ViewCalculator.compute_view_index already flips to match VoxCity coordinate system
@@ -253,7 +420,7 @@ def get_view_index_gpu(
             vmin = kwargs.get('vmin', 0.0)
             vmax = kwargs.get('vmax', 1.0)
             
-            cmap = plt.cm.get_cmap(colormap).copy()
+            cmap = plt.get_cmap(colormap).copy()
             cmap.set_bad(color='lightgray')
             plt.figure(figsize=(10, 8))
             plt.imshow(vi_map, origin='lower', cmap=cmap, vmin=vmin, vmax=vmax)
@@ -307,6 +474,8 @@ def get_view_index(voxcity, mode=None, hit_values=None, inclusion_mode=True, fas
     tree_k = kwargs.pop('tree_k', 0.5)
     tree_lad = kwargs.pop('tree_lad', 1.0)
     show_plot = kwargs.pop('show_plot', True)  # VoxCity default shows plot
+    computation_mask = kwargs.pop('computation_mask', None)
+    include_building_roofs = kwargs.pop('include_building_roofs', False)
     
     return get_view_index_gpu(
         voxcity,
@@ -323,6 +492,8 @@ def get_view_index(voxcity, mode=None, hit_values=None, inclusion_mode=True, fas
         tree_k=tree_k,
         tree_lad=tree_lad,
         show_plot=show_plot,
+        computation_mask=computation_mask,
+        include_building_roofs=include_building_roofs,
         **kwargs
     )
 
@@ -354,6 +525,8 @@ def get_sky_view_factor_map(voxcity, show_plot=False, **kwargs):
     tree_k = kwargs.pop('tree_k', 0.6)
     tree_lad = kwargs.pop('tree_lad', 1.0)
     colormap = kwargs.pop('colormap', 'BuPu_r')
+    computation_mask = kwargs.pop('computation_mask', None)
+    include_building_roofs = kwargs.pop('include_building_roofs', False)
     
     return get_view_index_gpu(
         voxcity,
@@ -367,6 +540,8 @@ def get_sky_view_factor_map(voxcity, show_plot=False, **kwargs):
         tree_lad=tree_lad,
         show_plot=show_plot,
         colormap=colormap,
+        computation_mask=computation_mask,
+        include_building_roofs=include_building_roofs,
         **kwargs
     )
 
@@ -394,7 +569,10 @@ def get_surface_view_factor(voxcity, mode=None, **kwargs):
             - tree_lad (float): Leaf area density (default: 1.0)
             - target_values (tuple): Target voxel values (default: (0,))
             - inclusion_mode (bool): Inclusion vs exclusion mode (default: False)
-            - building_class_id (int): Building class ID for mesh extraction (default: -3)
+            - building_class_id (int or iterable): Building-surface class code(s)
+              for mesh extraction; default (-3, -16) includes window/glass cells.
+            - target_selectors (list): Optional surface selectors limiting computed faces
+            - reference_mesh: Optional reference mesh used to reuse surface metadata
             - progress_report (bool): Show progress (default: False)
             - obj_export (bool): Export mesh to OBJ (default: False)
     
@@ -413,9 +591,19 @@ def get_surface_view_factor(voxcity, mode=None, **kwargs):
     n_rays = kwargs.get('N_rays', kwargs.get('n_rays', None))
     tree_k = kwargs.get('tree_k', 0.6)
     tree_lad = kwargs.get('tree_lad', 1.0)
-    building_class_id = kwargs.get('building_class_id', -3)
+    self_occlusion_guard = bool(kwargs.get('self_occlusion_guard', False))
+    # None -> building-surface group (buildings + windows), resolved at mesh build.
+    building_class_id = kwargs.get('building_class_id', None)
+    target_selectors = kwargs.get('target_selectors', None)
     progress_report = kwargs.get('progress_report', False)
-    
+    # Optimization fast-path: trees move but buildings/windows do not, so the
+    # building-surface topology is stable across candidates. When enabled and a
+    # reference mesh is supplied, reuse its geometry instead of rebuilding the
+    # whole-city mesh every call. Tree occlusion is still applied per-candidate
+    # in the ray-tracing kernel via the voxel masks.
+    reuse_reference_mesh = kwargs.get('reuse_reference_mesh', False)
+    reference_mesh = kwargs.get('reference_mesh', None)
+
     # Handle mode parameter
     if mode == 'sky':
         target_values = (0,)
@@ -429,41 +617,81 @@ def get_surface_view_factor(voxcity, mode=None, **kwargs):
     
     # Try to import mesh creation utility
     try:
-        from voxcity.geoprocessor.mesh import create_voxel_mesh
+        from voxcity.geoprocessor.mesh import create_voxel_mesh, BUILDING_SURFACE_CLASSES
     except ImportError:
         raise ImportError("VoxCity geoprocessor.mesh module required for surface view factor calculation")
-    
+    if building_class_id is None:
+        building_class_id = BUILDING_SURFACE_CLASSES
+
     # Create mesh from building voxels
-    try:
-        building_mesh = create_voxel_mesh(
-            voxel_data,
-            building_class_id,
-            meshsize,
-            building_id_grid=building_id_grid,
-            mesh_type='open_air'
-        )
-        if building_mesh is None or len(building_mesh.faces) == 0:
-            print("No surfaces found in voxel data for the specified class.")
+    if (
+        reuse_reference_mesh
+        and reference_mesh is not None
+        and getattr(reference_mesh, "faces", None) is not None
+        and len(reference_mesh.faces) > 0
+    ):
+        building_mesh = reference_mesh
+    else:
+        try:
+            building_mesh = create_voxel_mesh(
+                voxel_data,
+                building_class_id,
+                meshsize,
+                building_id_grid=building_id_grid,
+                mesh_type='open_air'
+            )
+            if building_mesh is None or len(building_mesh.faces) == 0:
+                print("No surfaces found in voxel data for the specified class.")
+                return None
+        except Exception as e:
+            print(f"Error during mesh extraction: {e}")
             return None
-    except Exception as e:
-        print(f"Error during mesh extraction: {e}")
-        return None
     
     if progress_report:
         print(f"Processing view factor for {len(building_mesh.faces)} faces...")
-    
-    face_centers = building_mesh.triangles_center.astype(np.float32)
-    face_normals = building_mesh.face_normals.astype(np.float32)
-    
+
+    face_centers = scene_points_to_uv_domain(building_mesh.triangles_center).astype(np.float32)
+    face_normals = scene_vectors_to_uv_domain(building_mesh.face_normals).astype(np.float32)
+    total_face_count = len(face_centers)
+    target_face_indices = None
+
+    if target_selectors is not None:
+        reference_mesh = kwargs.get('reference_mesh', None)
+        target_face_mask = resolve_target_face_mask(
+            building_mesh, target_selectors, reference_mesh=reference_mesh,
+        )
+        target_face_indices = np.flatnonzero(target_face_mask)
+        if len(target_face_indices) == 0:
+            if not hasattr(building_mesh, 'metadata'):
+                building_mesh.metadata = {}
+            building_mesh.metadata[value_name] = np.full(total_face_count, np.nan, dtype=np.float32)
+            return building_mesh
+
+        face_centers = face_centers[target_face_indices]
+        face_normals = face_normals[target_face_indices]
+
     # Get or create cached domain to avoid Taichi memory issues
     domain = _get_or_create_domain(nx, ny, nz, meshsize)
-    
+
+    surface_workspace = _get_or_create_surface_view_workspace(
+        nx=nx,
+        ny=ny,
+        nz=nz,
+        meshsize=meshsize,
+        n_faces=int(face_centers.shape[0]),
+        n_azimuth=n_azimuth,
+        n_elevation=n_elevation,
+        ray_sampling=ray_sampling,
+        n_rays=n_rays,
+    )
+
     calc = SurfaceViewFactorCalculator(
         domain,
         n_azimuth=n_azimuth,
         n_elevation=n_elevation,
         ray_sampling=ray_sampling,
-        n_rays=n_rays
+        n_rays=n_rays,
+        precompute_directions=False,
     )
     
     # Compute surface view factors
@@ -474,8 +702,16 @@ def get_surface_view_factor(voxcity, mode=None, **kwargs):
         target_values=target_values,
         inclusion_mode=inclusion_mode,
         tree_k=tree_k,
-        tree_lad=tree_lad
+        tree_lad=tree_lad,
+        workspace=surface_workspace,
+        building_ids=building_id_grid,
+        self_occlusion_guard=self_occlusion_guard,
     )
+
+    if target_face_indices is not None:
+        restricted_values = np.full(total_face_count, np.nan, dtype=face_vf_values.dtype)
+        restricted_values[target_face_indices] = face_vf_values
+        face_vf_values = restricted_values
     
     # Add values to mesh metadata
     if not hasattr(building_mesh, 'metadata'):
@@ -526,6 +762,7 @@ def get_landmark_visibility_map(voxcity, building_gdf=None, **kwargs):
     tree_k = kwargs.pop('tree_k', 0.6)
     tree_lad = kwargs.pop('tree_lad', 1.0)
     colormap = kwargs.pop('colormap', 'viridis')
+    include_building_roofs = kwargs.pop('include_building_roofs', False)
     
     # Get landmark IDs from various sources if not provided
     if landmark_building_ids is None:
@@ -584,6 +821,7 @@ def get_landmark_visibility_map(voxcity, building_gdf=None, **kwargs):
         tree_lad=tree_lad,
         show_plot=True,  # VoxCity default shows plot
         colormap=colormap,
+        include_building_roofs=include_building_roofs,
         **kwargs
     )
 
@@ -605,7 +843,8 @@ def get_surface_landmark_visibility(voxcity, building_gdf=None, **kwargs):
             - landmark_polygon: Polygon to select landmark buildings
             - tree_k (float): Tree extinction coefficient (default: 0.6)
             - tree_lad (float): Leaf area density (default: 1.0)
-            - building_class_id (int): Building class ID (default: -3)
+            - building_class_id (int or iterable): Building-surface class code(s);
+              default (-3, -16) includes window/glass cells.
             - progress_report (bool): Show progress (default: False)
             - colormap (str): Matplotlib colormap name (default: 'RdYlGn')
             - obj_export (bool): Export mesh to OBJ (default: False)
@@ -628,7 +867,8 @@ def get_surface_landmark_visibility(voxcity, building_gdf=None, **kwargs):
     landmark_polygon = kwargs.get('landmark_polygon', None)
     tree_k = kwargs.get('tree_k', 0.6)
     tree_lad = kwargs.get('tree_lad', 1.0)
-    building_class_id = kwargs.get('building_class_id', -3)
+    # None -> building-surface group (buildings + windows), resolved at mesh build.
+    building_class_id = kwargs.get('building_class_id', None)
     colormap = kwargs.get('colormap', 'RdYlGn')
     landmark_value = -30
     
@@ -697,7 +937,9 @@ def get_surface_landmark_visibility(voxcity, building_gdf=None, **kwargs):
     
     # Create mesh
     try:
-        from voxcity.geoprocessor.mesh import create_voxel_mesh
+        from voxcity.geoprocessor.mesh import create_voxel_mesh, BUILDING_SURFACE_CLASSES
+        if building_class_id is None:
+            building_class_id = BUILDING_SURFACE_CLASSES
         building_mesh = create_voxel_mesh(
             voxel_data_for_mesh,
             building_class_id,
@@ -716,13 +958,13 @@ def get_surface_landmark_visibility(voxcity, building_gdf=None, **kwargs):
     
     if progress_report:
         print(f"Processing landmark visibility for {len(building_mesh.faces)} faces...")
-    
-    face_centers = building_mesh.triangles_center.astype(np.float32)
-    face_normals = building_mesh.face_normals.astype(np.float32)
-    
+
+    face_centers = scene_points_to_uv_domain(building_mesh.triangles_center).astype(np.float32)
+    face_normals = scene_vectors_to_uv_domain(building_mesh.face_normals).astype(np.float32)
+
     # Get or create cached domain to avoid Taichi memory issues
     domain = _get_or_create_domain(nx, ny, nz, meshsize)
-    
+
     calc = SurfaceLandmarkVisibilityCalculator(domain)
     calc.set_landmarks_from_positions(landmark_positions)
     
@@ -759,7 +1001,7 @@ def get_surface_landmark_visibility(voxcity, building_gdf=None, **kwargs):
             output_file_name = kwargs.get('output_file_name', 'surface_landmark_visibility')
             os.makedirs(output_dir, exist_ok=True)
             
-            cmap = plt.cm.get_cmap(colormap)
+            cmap = plt.get_cmap(colormap)
             face_colors = np.zeros((len(visibility_values), 4))
             for i, val in enumerate(visibility_values):
                 if np.isnan(val):
@@ -827,6 +1069,7 @@ def get_landmark_visibility_map_gpu(
     tree_k: float = 0.6,
     tree_lad: float = 1.0,
     show_plot: bool = False,
+    include_building_roofs: bool = False,
     **kwargs
 ) -> Tuple[np.ndarray, np.ndarray]:
     """
@@ -875,7 +1118,8 @@ def get_landmark_visibility_map_gpu(
         voxel_data=voxel_data_modified,
         view_height_voxel=view_height_voxel,
         tree_k=tree_k,
-        tree_lad=tree_lad
+        tree_lad=tree_lad,
+        include_building_roofs=include_building_roofs,
     )
     
     # Plot if requested
@@ -885,7 +1129,7 @@ def get_landmark_visibility_map_gpu(
             import matplotlib.patches as mpatches
             colormap = kwargs.get('colormap', 'viridis')
             
-            cmap = plt.cm.get_cmap(colormap, 2).copy()
+            cmap = plt.get_cmap(colormap, 2).copy()
             cmap.set_bad(color='lightgray')
             plt.figure(figsize=(10, 8))
             plt.imshow(visibility_map, origin='lower', cmap=cmap, vmin=0, vmax=1)

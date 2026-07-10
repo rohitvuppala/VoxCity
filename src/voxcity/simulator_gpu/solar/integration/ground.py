@@ -26,6 +26,9 @@ from .utils import (
     load_epw_data,
     get_solar_positions_astral,
     add_metadata_to_array,
+    get_location_from_voxcity,
+    get_timezone_offset_from_location,
+    generate_annual_hourly_dataframe,
 )
 
 from .caching import (
@@ -89,8 +92,13 @@ def _compute_ground_irradiance_with_reflections(
     )
     
     # Set solar position for this timestep
+    rotation_angle = 0
+    extras = getattr(voxcity, 'extras', None)
+    if isinstance(extras, dict):
+        rotation_angle = extras.get('rotation_angle', 0)
+
     sun_dir_x, sun_dir_y, sun_dir_z, cos_zenith = compute_sun_direction(
-        azimuth_degrees_ori, elevation_degrees
+        azimuth_degrees_ori, elevation_degrees, rotation_angle
     )
     
     # Set sun direction and cos_zenith directly on the SolarCalculator fields
@@ -149,11 +157,6 @@ def _compute_ground_irradiance_with_reflections(
                         if np.isnan(direct_map[ii, jj]):
                             direct_map[ii, jj] = sw_in_direct[idx]
                             diffuse_map[ii, jj] = sw_in_diffuse[idx]
-    
-    # Flip to match VoxCity coordinate system
-    direct_map = np.flipud(direct_map)
-    diffuse_map = np.flipud(diffuse_map)
-    reflected_map = np.flipud(reflected_map)
     
     return direct_map, diffuse_map, reflected_map
 
@@ -224,36 +227,40 @@ def get_direct_solar_irradiance_map(
         tree_k = kwargs.get('tree_k', 0.6)
         tree_lad = kwargs.get('tree_lad', 1.0)
         
-        # Convert to sun direction vector
-        azimuth_degrees = 180 - azimuth_degrees_ori
-        azimuth_radians = np.deg2rad(azimuth_degrees)
+        # Convert to sun direction vector, accounting for grid rotation
+        rotation_angle = 0
+        extras = getattr(voxcity, 'extras', None)
+        if isinstance(extras, dict):
+            rotation_angle = extras.get('rotation_angle', 0)
+
+        dx_dir, dy_dir, dz_dir, _ = compute_sun_direction(
+            azimuth_degrees_ori, elevation_degrees, rotation_angle
+        )
         elevation_radians = np.deg2rad(elevation_degrees)
         
-        dx_dir = np.cos(elevation_radians) * np.cos(azimuth_radians)
-        dy_dir = np.cos(elevation_radians) * np.sin(azimuth_radians)
-        dz_dir = np.sin(elevation_radians)
-        
         # Compute transmittance map using ray tracing
+        computation_mask = kwargs.pop('computation_mask', None)
+        include_building_roofs = kwargs.get('include_building_roofs', False)
         transmittance_map = compute_direct_transmittance_map_gpu(
             voxel_data=voxel_data,
             sun_direction=(dx_dir, dy_dir, dz_dir),
             view_point_height=view_point_height,
             meshsize=meshsize,
             tree_k=tree_k,
-            tree_lad=tree_lad
+            tree_lad=tree_lad,
+            computation_mask=computation_mask,
+            include_building_roofs=include_building_roofs,
         )
         
         # Convert to horizontal irradiance
         sin_elev = np.sin(elevation_radians)
         direct_map = transmittance_map * direct_normal_irradiance * sin_elev
         
-        # Flip to match VoxCity coordinate system
-        direct_map = np.flipud(direct_map)
     
     if show_plot:
         try:
             import matplotlib.pyplot as plt
-            cmap = plt.cm.get_cmap(colormap).copy()
+            cmap = plt.get_cmap(colormap).copy()
             cmap.set_bad(color='lightgray')
             plt.figure(figsize=(10, 8))
             plt.imshow(direct_map, origin='lower', cmap=cmap, vmin=vmin, vmax=vmax)
@@ -330,7 +337,7 @@ def get_diffuse_solar_irradiance_map(
     if show_plot:
         try:
             import matplotlib.pyplot as plt
-            cmap = plt.cm.get_cmap(colormap).copy()
+            cmap = plt.get_cmap(colormap).copy()
             cmap.set_bad(color='lightgray')
             plt.figure(figsize=(10, 8))
             plt.imshow(diffuse_map, origin='lower', cmap=cmap, vmin=vmin, vmax=vmax)
@@ -425,7 +432,7 @@ def get_global_solar_irradiance_map(
         vmax = kwargs.get('vmax', max(float(np.nanmax(global_map)), 1.0))
         try:
             import matplotlib.pyplot as plt
-            cmap = plt.cm.get_cmap(colormap).copy()
+            cmap = plt.get_cmap(colormap).copy()
             cmap.set_bad(color='lightgray')
             plt.figure(figsize=(10, 8))
             plt.imshow(global_map, origin='lower', cmap=cmap, vmin=vmin, vmax=vmax)
@@ -445,12 +452,12 @@ def get_global_solar_irradiance_map(
     # Apply computation mask if provided
     if computation_mask is not None:
         if computation_mask.shape == global_map.shape:
-            global_map = np.where(np.flipud(computation_mask), global_map, np.nan)
-        elif computation_mask.T.shape == global_map.shape:
-            global_map = np.where(np.flipud(computation_mask.T), global_map, np.nan)
+            global_map = np.where(computation_mask, global_map, np.nan)
         else:
-            if computation_mask.shape == global_map.shape:
-                global_map = np.where(computation_mask, global_map, np.nan)
+            raise ValueError(
+                "computation_mask must match result shape in uv layout: "
+                f"expected {global_map.shape}, got {computation_mask.shape}"
+            )
     
     return global_map
 
@@ -486,6 +493,8 @@ def get_cumulative_global_solar_irradiance(
             - computation_mask (np.ndarray): Optional 2D boolean mask
             - start_time (str): Start time 'MM-DD HH:MM:SS'
             - end_time (str): End time 'MM-DD HH:MM:SS'
+            - daily_start_hour (int): Optional inclusive hour-of-day lower bound (0-23)
+            - daily_end_hour (int): Optional inclusive hour-of-day upper bound (0-23)
             - view_point_height (float): Observer height
             - use_sky_patches (bool): Use sky patch optimization (default: True)
             - sky_discretization (str): 'tregenza', 'reinhart', etc.
@@ -504,6 +513,8 @@ def get_cumulative_global_solar_irradiance(
     colormap = kwargs.pop('colormap', 'magma')
     start_time = kwargs.pop('start_time', '01-01 05:00:00')
     end_time = kwargs.pop('end_time', '01-01 20:00:00')
+    daily_start_hour = kwargs.pop('daily_start_hour', None)
+    daily_end_hour = kwargs.pop('daily_end_hour', None)
     progress_report = kwargs.pop('progress_report', False)
     use_sky_patches = kwargs.pop('use_sky_patches', True)
     sky_discretization = kwargs.pop('sky_discretization', 'tregenza')
@@ -512,7 +523,9 @@ def get_cumulative_global_solar_irradiance(
         raise ValueError("No data in EPW dataframe.")
     
     # Filter dataframe to period
-    df_period_utc = filter_df_to_period(df, start_time, end_time, tz)
+    df_period_utc = filter_df_to_period(df, start_time, end_time, tz,
+                                        daily_start_hour=daily_start_hour,
+                                        daily_end_hour=daily_end_hour)
     
     # Get solar positions
     solar_positions = get_solar_positions_astral(df_period_utc.index, lon, lat)
@@ -722,16 +735,19 @@ def get_cumulative_global_solar_irradiance(
     # Apply computation mask
     if computation_mask is not None:
         if computation_mask.shape == cumulative_map.shape:
-            cumulative_map = np.where(np.flipud(computation_mask), cumulative_map, np.nan)
-        elif computation_mask.T.shape == cumulative_map.shape:
-            cumulative_map = np.where(np.flipud(computation_mask.T), cumulative_map, np.nan)
+            cumulative_map = np.where(computation_mask, cumulative_map, np.nan)
+        else:
+            raise ValueError(
+                "computation_mask must match result shape in uv layout: "
+                f"expected {cumulative_map.shape}, got {computation_mask.shape}"
+            )
     
     if show_plot:
         vmax = kwargs.get('vmax', float(np.nanmax(cumulative_map)) if not np.all(np.isnan(cumulative_map)) else 1.0)
         vmin = kwargs.get('vmin', 0.0)
         try:
             import matplotlib.pyplot as plt
-            cmap = plt.cm.get_cmap(colormap).copy()
+            cmap = plt.get_cmap(colormap).copy()
             cmap.set_bad(color='lightgray')
             plt.figure(figsize=(10, 8))
             plt.imshow(cumulative_map, origin='lower', cmap=cmap, vmin=vmin, vmax=vmax)
@@ -751,6 +767,9 @@ def get_sunlight_hours(
     download_nearest_epw: bool = False,
     dni_threshold: float = 120.0,
     show_plot: bool = False,
+    lon: float = None,
+    lat: float = None,
+    tz: float = None,
     **kwargs
 ) -> np.ndarray:
     """
@@ -759,16 +778,23 @@ def get_sunlight_hours(
     Supports two modes:
     
     **PSH (Probable Sunlight Hours)**: Uses EPW weather data to account for cloud cover.
+      Requires an EPW file (via epw_file_path or download_nearest_epw).
     
     **DSH (Direct Sun Hours)**: Assumes clear sky for all hours.
+      Does NOT require an EPW file. Location (lon/lat) is automatically
+      extracted from the VoxCity object, and timezone is inferred from
+      the location. These can be overridden via the lon, lat, tz parameters.
     
     Args:
         voxcity: VoxCity object
         mode: 'PSH' (Probable Sunlight Hours) or 'DSH' (Direct Sun Hours)
-        epw_file_path: Path to EPW file
+        epw_file_path: Path to EPW file (required for PSH, optional for DSH)
         download_nearest_epw: If True, download nearest EPW based on location
         dni_threshold: DNI threshold for PSH mode (default: 120.0 W/m², WMO standard)
         show_plot: Whether to display a matplotlib plot
+        lon: Longitude in degrees (optional, extracted from voxcity if not provided)
+        lat: Latitude in degrees (optional, extracted from voxcity if not provided)
+        tz: Timezone offset in hours (optional, inferred from location if not provided)
         **kwargs: Additional parameters
     
     Returns:
@@ -793,20 +819,46 @@ def get_sunlight_hours(
     use_sky_patches = kwargs.pop('use_sky_patches', True)
     sky_discretization = kwargs.pop('sky_discretization', 'tregenza')
     
-    # Load EPW data
-    weather_df, lon, lat, tz = load_epw_data(
-        epw_file_path=epw_file_path,
-        download_nearest_epw=download_nearest_epw,
-        voxcity=voxcity,
-        **kwargs
-    )
-    
-    if progress_report:
-        print(f"  Mode: {mode}")
-        print(f"  Location: lon={lon:.4f}, lat={lat:.4f}, tz={tz}")
-    
-    if mode == 'PSH' and 'DNI' not in weather_df.columns:
-        raise ValueError("Weather dataframe must have 'DNI' column for PSH mode.")
+    # Load data depending on mode
+    if mode == 'DSH' and epw_file_path is None and not download_nearest_epw:
+        # DSH mode without EPW: derive location and timezone from voxcity
+        if lat is None or lon is None:
+            _lat, _lon = get_location_from_voxcity(voxcity)
+            if lat is None:
+                lat = _lat
+            if lon is None:
+                lon = _lon
+        if tz is None:
+            tz = get_timezone_offset_from_location(lon, lat)
+        
+        # Generate synthetic annual hourly timestamps
+        weather_df = generate_annual_hourly_dataframe()
+        
+        if progress_report:
+            print(f"  Mode: {mode} (no EPW file needed)")
+            print(f"  Location: lon={lon:.4f}, lat={lat:.4f}, tz={tz}")
+    else:
+        # PSH mode or DSH with EPW provided
+        weather_df, lon_epw, lat_epw, tz_epw = load_epw_data(
+            epw_file_path=epw_file_path,
+            download_nearest_epw=download_nearest_epw,
+            voxcity=voxcity,
+            **kwargs
+        )
+        # Use EPW values as defaults, but allow user overrides
+        if lon is None:
+            lon = lon_epw
+        if lat is None:
+            lat = lat_epw
+        if tz is None:
+            tz = tz_epw
+        
+        if progress_report:
+            print(f"  Mode: {mode}")
+            print(f"  Location: lon={lon:.4f}, lat={lat:.4f}, tz={tz}")
+        
+        if mode == 'PSH' and 'DNI' not in weather_df.columns:
+            raise ValueError("Weather dataframe must have 'DNI' column for PSH mode.")
     
     # Filter dataframe to period
     df_period_utc = filter_df_to_period(weather_df, period_start, period_end, tz)
@@ -977,9 +1029,12 @@ def get_sunlight_hours(
     # Apply computation mask
     if computation_mask is not None:
         if computation_mask.shape == sunlight_hours_map.shape:
-            sunlight_hours_map = np.where(np.flipud(computation_mask), sunlight_hours_map, np.nan)
-        elif computation_mask.T.shape == sunlight_hours_map.shape:
-            sunlight_hours_map = np.where(np.flipud(computation_mask.T), sunlight_hours_map, np.nan)
+            sunlight_hours_map = np.where(computation_mask, sunlight_hours_map, np.nan)
+        else:
+            raise ValueError(
+                "computation_mask must match result shape in uv layout: "
+                f"expected {sunlight_hours_map.shape}, got {computation_mask.shape}"
+            )
     
     if progress_report:
         print(f"Sunlight hours complete:")
@@ -991,7 +1046,7 @@ def get_sunlight_hours(
             import matplotlib.pyplot as plt
             vmax = kwargs.get('vmax', potential_hours)
             vmin = kwargs.get('vmin', 0.0)
-            cmap = plt.cm.get_cmap(colormap).copy()
+            cmap = plt.get_cmap(colormap).copy()
             cmap.set_bad(color='lightgray')
             plt.figure(figsize=(10, 8))
             plt.imshow(sunlight_hours_map, origin='lower', cmap=cmap, vmin=vmin, vmax=vmax)

@@ -11,8 +11,14 @@ These functions match the voxcity.simulator.solar API signatures for
 drop-in replacement with GPU acceleration.
 """
 
+import logging
+
 import numpy as np
 from typing import Optional, Tuple, Dict
+from scipy.spatial import cKDTree
+
+from voxcity.geoprocessor.surface_meta import resolve_target_face_mask
+from voxcity.simulator.common.coordinates import uv_domain_points_to_scene
 
 from .utils import (
     VOXCITY_BUILDING_CODE,
@@ -24,13 +30,58 @@ from .utils import (
     get_solar_positions_astral,
     compute_boundary_vertical_mask,
     apply_computation_mask_to_faces,
+    get_timezone_offset_from_location,
+    generate_annual_hourly_dataframe,
 )
 
 from .caching import (
     get_building_radiation_model_cache,
     get_or_create_building_radiation_model,
     CachedBuildingRadiationModel,
+    BUILDING_SURFACE_CLASSES,
 )
+
+
+logger = logging.getLogger(__name__)
+
+
+def _scene_grid_bounds(shape, meshsize):
+    ny_vc, nx_vc, nz = shape
+    return np.array([
+        [0.0, 0.0, 0.0],
+        [nx_vc * meshsize, ny_vc * meshsize, nz * meshsize],
+    ], dtype=np.float64)
+
+
+def _mesh_geometry_signature(mesh):
+    vertices = np.asarray(mesh.vertices)
+    if vertices.size == 0:
+        bounds = ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+    else:
+        bounds_arr = np.round(np.asarray(mesh.bounds, dtype=np.float64), 9)
+        bounds = (tuple(bounds_arr[0]), tuple(bounds_arr[1]))
+    return (id(mesh), len(mesh.faces), bounds)
+
+
+def _map_mesh_faces_to_surfaces(mesh_face_centers, mesh_face_normals, surface_centers_scene, surface_normals_scene, bldg_indices):
+    mesh_normals_key = np.rint(mesh_face_normals).astype(np.int8)
+    surface_normals_key = np.rint(surface_normals_scene).astype(np.int8)
+    result = np.empty(len(mesh_face_centers), dtype=np.int64)
+
+    for normal_key in np.unique(mesh_normals_key, axis=0):
+        face_mask = np.all(mesh_normals_key == normal_key, axis=1)
+        surface_mask = np.all(surface_normals_key[bldg_indices] == normal_key, axis=1)
+        candidate_indices = bldg_indices[surface_mask]
+
+        if candidate_indices.size == 0:
+            result[face_mask] = -1
+            continue
+
+        tree = cKDTree(surface_centers_scene[candidate_indices])
+        _, nearest_idx = tree.query(mesh_face_centers[face_mask], k=1)
+        result[face_mask] = candidate_indices[nearest_idx]
+
+    return result
 
 
 # =============================================================================
@@ -61,8 +112,11 @@ def get_building_solar_irradiance(
         **kwargs: Additional parameters including:
             - with_reflections (bool): Enable multi-bounce reflections (default: False)
             - n_reflection_steps (int): Number of reflection bounces (default: 2)
-            - building_class_id (int): Building voxel class code (default: -3)
+            - building_class_id (int or iterable): Building-surface voxel
+              class code(s); default (-3, -16) includes window/glass cells.
             - computation_mask (np.ndarray): Optional 2D boolean mask
+            - target_selectors (list): Optional surface selectors limiting returned faces
+            - reference_mesh: Optional reference mesh for target selector metadata fast path
             - progress_report (bool): Print progress (default: False)
     
     Returns:
@@ -83,10 +137,18 @@ def get_building_solar_irradiance(
     
     # Extract parameters
     progress_report = kwargs.pop('progress_report', False)
-    building_class_id = kwargs.pop('building_class_id', -3)
+    building_class_id = kwargs.pop('building_class_id', BUILDING_SURFACE_CLASSES)
     n_reflection_steps = kwargs.pop('n_reflection_steps', 2)
     with_reflections = kwargs.pop('with_reflections', False)
     computation_mask = kwargs.pop('computation_mask', None)
+    target_selectors = kwargs.pop('target_selectors', None)
+    if target_selectors is not None and with_reflections:
+        logger.warning(
+            "target_selectors for building solar irradiance currently use output-only restriction; "
+            "disabling reflections because reflected exchange is computed over the full PALM surface set."
+        )
+        with_reflections = False
+        n_reflection_steps = 0
     
     if not with_reflections:
         n_reflection_steps = 0
@@ -101,8 +163,13 @@ def get_building_solar_irradiance(
     )
     
     # Set solar position
+    rotation_angle = 0
+    extras = getattr(voxcity, 'extras', None)
+    if isinstance(extras, dict):
+        rotation_angle = extras.get('rotation_angle', 0)
+
     sun_dir_x, sun_dir_y, sun_dir_z, cos_zenith = compute_sun_direction(
-        azimuth_degrees_ori, elevation_degrees
+        azimuth_degrees_ori, elevation_degrees, rotation_angle
     )
     
     model.solar_calc.sun_direction[None] = (sun_dir_x, sun_dir_y, sun_dir_z)
@@ -161,20 +228,34 @@ def get_building_solar_irradiance(
         face_svf = None
     
     n_mesh_faces = len(building_mesh.faces)
+    target_face_mask = None
+    if target_selectors is not None:
+        reference_mesh = kwargs.get("reference_mesh", None)
+        target_face_mask = resolve_target_face_mask(
+            building_mesh, target_selectors, reference_mesh=reference_mesh,
+        )
+        if target_face_mask.shape != (n_mesh_faces,):
+            raise ValueError("target_selectors resolved to a mask with the wrong face count")
+
+    mesh_signature = _mesh_geometry_signature(building_mesh)
+    cache_matches_mesh = (
+        cache is not None and
+        cache.mesh_geometry_signature == mesh_signature
+    )
     
     # Map palm_solar values to mesh faces
     if len(bldg_indices) > 0:
         if (cache is not None and 
             cache.mesh_to_surface_idx is not None and 
-            len(cache.mesh_to_surface_idx) == n_mesh_faces):
+            len(cache.mesh_to_surface_idx) == n_mesh_faces and
+            cache_matches_mesh):
             mesh_to_surface_idx = cache.mesh_to_surface_idx
         else:
-            from scipy.spatial import cKDTree
-            
             surf_centers_all = model.surfaces.center.to_numpy()[:n_surfaces]
-            bldg_centers = surf_centers_all[bldg_indices]
+            surf_centers_scene = uv_domain_points_to_scene(surf_centers_all)
+            surf_normals_scene = uv_domain_points_to_scene(model.surfaces.normal.to_numpy()[:n_surfaces])
             
-            if cache is not None and cache.mesh_face_centers is not None:
+            if cache_matches_mesh and cache.mesh_face_centers is not None:
                 mesh_face_centers = cache.mesh_face_centers
             else:
                 mesh_face_centers = building_mesh.triangles_center
@@ -182,18 +263,27 @@ def get_building_solar_irradiance(
                     cache.mesh_face_centers = mesh_face_centers.copy()
                     cache.mesh_face_normals = building_mesh.face_normals.copy()
             
-            tree = cKDTree(bldg_centers)
-            distances, nearest_idx = tree.query(mesh_face_centers, k=1)
-            
-            mesh_to_surface_idx = bldg_indices[nearest_idx]
+            mesh_to_surface_idx = _map_mesh_faces_to_surfaces(
+                mesh_face_centers,
+                building_mesh.face_normals,
+                surf_centers_scene,
+                surf_normals_scene,
+                bldg_indices,
+            )
             
             if cache is not None:
                 cache.mesh_to_surface_idx = mesh_to_surface_idx
+                cache.mesh_geometry_signature = mesh_signature
         
-        sw_in_direct = sw_in_direct_all[mesh_to_surface_idx]
-        sw_in_diffuse = sw_in_diffuse_all[mesh_to_surface_idx]
-        sw_in_reflected = sw_in_reflected_all[mesh_to_surface_idx]
-        total_sw = total_sw_all[mesh_to_surface_idx]
+        valid_surface_mask = mesh_to_surface_idx >= 0
+        sw_in_direct = np.full(n_mesh_faces, np.nan, dtype=np.float64)
+        sw_in_diffuse = np.full(n_mesh_faces, np.nan, dtype=np.float64)
+        sw_in_reflected = np.full(n_mesh_faces, np.nan, dtype=np.float64)
+        total_sw = np.full(n_mesh_faces, np.nan, dtype=np.float64)
+        sw_in_direct[valid_surface_mask] = sw_in_direct_all[mesh_to_surface_idx[valid_surface_mask]]
+        sw_in_diffuse[valid_surface_mask] = sw_in_diffuse_all[mesh_to_surface_idx[valid_surface_mask]]
+        sw_in_reflected[valid_surface_mask] = sw_in_reflected_all[mesh_to_surface_idx[valid_surface_mask]]
+        total_sw[valid_surface_mask] = total_sw_all[mesh_to_surface_idx[valid_surface_mask]]
     else:
         sw_in_direct = np.zeros(n_mesh_faces, dtype=np.float32)
         sw_in_diffuse = np.zeros(n_mesh_faces, dtype=np.float32)
@@ -201,16 +291,14 @@ def get_building_solar_irradiance(
         total_sw = np.zeros(n_mesh_faces, dtype=np.float32)
     
     # Handle boundary faces
-    if cache is not None and cache.boundary_mask is not None and len(cache.boundary_mask) == n_mesh_faces:
+    if (cache is not None and cache.boundary_mask is not None and
+            len(cache.boundary_mask) == n_mesh_faces and cache_matches_mesh):
         is_boundary_vertical = cache.boundary_mask
     else:
-        grid_bounds_real = np.array([
-            [0.0, 0.0, 0.0],
-            [nx_vc * meshsize, ny_vc * meshsize, nz * meshsize]
-        ], dtype=np.float64)
+        grid_bounds_real = _scene_grid_bounds(voxel_data.shape, meshsize)
         boundary_epsilon = meshsize * 0.05
         
-        if cache is not None and cache.mesh_face_centers is not None:
+        if cache_matches_mesh and cache.mesh_face_centers is not None:
             mesh_face_centers = cache.mesh_face_centers
             mesh_face_normals = cache.mesh_face_normals
         else:
@@ -223,6 +311,7 @@ def get_building_solar_irradiance(
         
         if cache is not None:
             cache.boundary_mask = is_boundary_vertical
+            cache.mesh_geometry_signature = mesh_signature
     
     sw_in_direct = np.where(is_boundary_vertical, np.nan, sw_in_direct)
     sw_in_diffuse = np.where(is_boundary_vertical, np.nan, sw_in_diffuse)
@@ -231,7 +320,7 @@ def get_building_solar_irradiance(
     
     # Apply computation mask
     if computation_mask is not None:
-        if cache is not None and cache.mesh_face_centers is not None:
+        if cache_matches_mesh and cache.mesh_face_centers is not None:
             mesh_face_centers = cache.mesh_face_centers
         else:
             mesh_face_centers = building_mesh.triangles_center
@@ -248,8 +337,15 @@ def get_building_solar_irradiance(
         total_sw = apply_computation_mask_to_faces(
             total_sw, mesh_face_centers, computation_mask, meshsize, (ny_vc, nx_vc)
         )
-    
-    building_mesh.metadata = {
+
+    if target_face_mask is not None:
+        sw_in_direct = np.where(target_face_mask, sw_in_direct, np.nan)
+        sw_in_diffuse = np.where(target_face_mask, sw_in_diffuse, np.nan)
+        sw_in_reflected = np.where(target_face_mask, sw_in_reflected, np.nan)
+        total_sw = np.where(target_face_mask, total_sw, np.nan)
+
+    metadata = dict(getattr(building_mesh, 'metadata', {}) or {})
+    metadata.update({
         'irradiance_direct': sw_in_direct,
         'irradiance_diffuse': sw_in_diffuse,
         'irradiance_reflected': sw_in_reflected,
@@ -257,7 +353,8 @@ def get_building_solar_irradiance(
         'direct': sw_in_direct,
         'diffuse': sw_in_diffuse,
         'global': total_sw,
-    }
+    })
+    building_mesh.metadata = metadata
     if face_svf is not None:
         building_mesh.metadata['svf'] = face_svf
     
@@ -308,16 +405,21 @@ def get_cumulative_building_solar_irradiance(
     kwargs = dict(kwargs)
     period_start = kwargs.pop('period_start', '01-01 00:00:00')
     period_end = kwargs.pop('period_end', '12-31 23:59:59')
+    daily_start_hour = kwargs.pop('daily_start_hour', None)
+    daily_end_hour = kwargs.pop('daily_end_hour', None)
     time_step_hours = float(kwargs.pop('time_step_hours', 1.0))
     progress_report = kwargs.pop('progress_report', False)
     use_sky_patches = kwargs.pop('use_sky_patches', False)
     computation_mask = kwargs.pop('computation_mask', None)
+    target_selectors = kwargs.get('target_selectors', None)
     
     if weather_df.empty:
         raise ValueError("No data in weather dataframe.")
     
     # Filter dataframe
-    df_period_utc = filter_df_to_period(weather_df, period_start, period_end, tz)
+    df_period_utc = filter_df_to_period(weather_df, period_start, period_end, tz,
+                                        daily_start_hour=daily_start_hour,
+                                        daily_end_hour=daily_end_hour)
     
     # Get solar positions
     solar_positions = get_solar_positions_astral(df_period_utc.index, lon, lat)
@@ -328,6 +430,15 @@ def get_cumulative_building_solar_irradiance(
     
     if n_faces == 0:
         raise ValueError("Building mesh has no faces")
+
+    target_face_mask = None
+    if target_selectors is not None:
+        reference_mesh = kwargs.get("reference_mesh", None)
+        target_face_mask = resolve_target_face_mask(
+            result_mesh, target_selectors, reference_mesh=reference_mesh,
+        )
+        if target_face_mask.shape != (n_faces,):
+            raise ValueError("target_selectors resolved to a mask with the wrong face count")
     
     cumulative_direct = np.zeros(n_faces, dtype=np.float64)
     cumulative_diffuse = np.zeros(n_faces, dtype=np.float64)
@@ -463,10 +574,7 @@ def get_cumulative_building_solar_irradiance(
     voxel_data = voxcity.voxels.classes
     meshsize = voxcity.voxels.meta.meshsize
     ny_vc, nx_vc, nz = voxel_data.shape
-    grid_bounds_real = np.array([
-        [0.0, 0.0, 0.0],
-        [ny_vc * meshsize, nx_vc * meshsize, nz * meshsize]
-    ], dtype=np.float64)
+    grid_bounds_real = _scene_grid_bounds(voxel_data.shape, meshsize)
     boundary_epsilon = meshsize * 0.05
     
     mesh_face_centers = result_mesh.triangles_center
@@ -491,6 +599,11 @@ def get_cumulative_building_solar_irradiance(
         cumulative_global = apply_computation_mask_to_faces(
             cumulative_global, mesh_face_centers, computation_mask, meshsize, (ny_vc, nx_vc)
         )
+
+    if target_face_mask is not None:
+        cumulative_direct = np.where(target_face_mask, cumulative_direct, np.nan)
+        cumulative_diffuse = np.where(target_face_mask, cumulative_diffuse, np.nan)
+        cumulative_global = np.where(target_face_mask, cumulative_global, np.nan)
     
     # Store results
     result_mesh.metadata = getattr(result_mesh, 'metadata', {})
@@ -513,6 +626,9 @@ def get_building_sunlight_hours(
     epw_file_path: str = None,
     download_nearest_epw: bool = False,
     dni_threshold: float = 120.0,
+    lon: float = None,
+    lat: float = None,
+    tz: float = None,
     **kwargs
 ):
     """
@@ -520,13 +636,19 @@ def get_building_sunlight_hours(
     
     Supports PSH (Probable Sunlight Hours) and DSH (Direct Sun Hours) modes.
     
+    **DSH mode** does NOT require an EPW file. Location is automatically
+    extracted from the VoxCity object and timezone is inferred.
+    
     Args:
         voxcity: VoxCity object
         building_svf_mesh: Trimesh object with building surfaces (optional)
         mode: 'PSH' or 'DSH'
-        epw_file_path: Path to EPW file
+        epw_file_path: Path to EPW file (required for PSH, optional for DSH)
         download_nearest_epw: If True, download nearest EPW
         dni_threshold: DNI threshold for PSH mode (default: 120.0 W/m²)
+        lon: Longitude in degrees (optional, extracted from voxcity if not provided)
+        lat: Latitude in degrees (optional, extracted from voxcity if not provided)
+        tz: Timezone offset in hours (optional, inferred from location if not provided)
         **kwargs: Additional parameters
     
     Returns:
@@ -542,6 +664,8 @@ def get_building_sunlight_hours(
     kwargs = dict(kwargs)
     period_start = kwargs.pop('period_start', '01-01 00:00:00')
     period_end = kwargs.pop('period_end', '12-31 23:59:59')
+    daily_start_hour = kwargs.pop('daily_start_hour', None)
+    daily_end_hour = kwargs.pop('daily_end_hour', None)
     time_step_hours = float(kwargs.pop('time_step_hours', 1.0))
     progress_report = kwargs.pop('progress_report', False)
     computation_mask = kwargs.pop('computation_mask', None)
@@ -549,19 +673,42 @@ def get_building_sunlight_hours(
     use_sky_patches = kwargs.pop('use_sky_patches', True)
     sky_discretization = kwargs.pop('sky_discretization', 'tregenza')
     
-    # Load EPW data
-    weather_df, lon, lat, tz = load_epw_data(
-        epw_file_path=epw_file_path,
-        download_nearest_epw=download_nearest_epw,
-        voxcity=voxcity,
-        **kwargs
-    )
-    
-    if mode == 'PSH' and 'DNI' not in weather_df.columns:
-        raise ValueError("Weather dataframe must have 'DNI' column for PSH mode.")
+    # Load data depending on mode
+    if mode == 'DSH' and epw_file_path is None and not download_nearest_epw:
+        # DSH mode without EPW: derive location and timezone from voxcity
+        if lat is None or lon is None:
+            _lat, _lon = get_location_from_voxcity(voxcity)
+            if lat is None:
+                lat = _lat
+            if lon is None:
+                lon = _lon
+        if tz is None:
+            tz = get_timezone_offset_from_location(lon, lat)
+        
+        # Generate synthetic annual hourly timestamps
+        weather_df = generate_annual_hourly_dataframe()
+    else:
+        # PSH mode or DSH with EPW provided
+        weather_df, lon_epw, lat_epw, tz_epw = load_epw_data(
+            epw_file_path=epw_file_path,
+            download_nearest_epw=download_nearest_epw,
+            voxcity=voxcity,
+            **kwargs
+        )
+        if lon is None:
+            lon = lon_epw
+        if lat is None:
+            lat = lat_epw
+        if tz is None:
+            tz = tz_epw
+        
+        if mode == 'PSH' and 'DNI' not in weather_df.columns:
+            raise ValueError("Weather dataframe must have 'DNI' column for PSH mode.")
     
     # Filter dataframe
-    df_period_utc = filter_df_to_period(weather_df, period_start, period_end, tz)
+    df_period_utc = filter_df_to_period(weather_df, period_start, period_end, tz,
+                                        daily_start_hour=daily_start_hour,
+                                        daily_end_hour=daily_end_hour)
     
     # Get solar positions
     solar_positions = get_solar_positions_astral(df_period_utc.index, lon, lat)
@@ -573,7 +720,7 @@ def get_building_sunlight_hours(
             voxel_data = voxcity.voxels.classes
             meshsize = voxcity.voxels.meta.meshsize
             building_id_grid = voxcity.buildings.ids
-            building_class_id = kwargs.pop('building_class_id', -3)
+            building_class_id = kwargs.pop('building_class_id', BUILDING_SURFACE_CLASSES)
             building_svf_mesh = create_voxel_mesh(
                 voxel_data,
                 building_class_id,
@@ -716,10 +863,7 @@ def get_building_sunlight_hours(
     voxel_data = voxcity.voxels.classes
     meshsize = voxcity.voxels.meta.meshsize
     ny_vc, nx_vc, nz = voxel_data.shape
-    grid_bounds_real = np.array([
-        [0.0, 0.0, 0.0],
-        [ny_vc * meshsize, nx_vc * meshsize, nz * meshsize]
-    ], dtype=np.float64)
+    grid_bounds_real = _scene_grid_bounds(voxel_data.shape, meshsize)
     
     mesh_face_centers = result_mesh.triangles_center
     mesh_face_normals = result_mesh.face_normals
@@ -790,11 +934,11 @@ def get_building_global_solar_irradiance_using_epw(
     if building_svf_mesh is None:
         try:
             from voxcity.geoprocessor.mesh import create_voxel_mesh
-            building_class_id = kwargs.get('building_class_id', -3)
+            building_class_id = kwargs.get('building_class_id', BUILDING_SURFACE_CLASSES)
             voxel_data = voxcity.voxels.classes
             meshsize = voxcity.voxels.meta.meshsize
             building_id_grid = voxcity.buildings.ids
-            
+
             building_svf_mesh = create_voxel_mesh(
                 voxel_data,
                 building_class_id,

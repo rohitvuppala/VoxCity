@@ -75,7 +75,8 @@ class LandmarkVisibilityCalculator:
         voxel_data: np.ndarray = None,
         view_height_voxel: int = 0,
         tree_k: float = 0.6,
-        tree_lad: float = 1.0
+        tree_lad: float = 1.0,
+        include_building_roofs: bool = False,
     ) -> np.ndarray:
         """
         Compute landmark visibility map.
@@ -100,7 +101,7 @@ class LandmarkVisibilityCalculator:
             is_tree = ti.field(dtype=ti.i32, shape=(self.nx, self.ny, self.nz))
             is_solid = ti.field(dtype=ti.i32, shape=(self.nx, self.ny, self.nz))
             is_walkable = ti.field(dtype=ti.i32, shape=(self.nx, self.ny, self.nz))
-            self._setup_masks_from_voxel(voxel_data, is_tree, is_solid, is_walkable)
+            self._setup_masks_from_voxel(voxel_data, include_building_roofs, is_tree, is_solid, is_walkable)
         else:
             is_tree = self.domain.is_tree
             is_solid = self.domain.is_solid
@@ -115,22 +116,23 @@ class LandmarkVisibilityCalculator:
         # Run GPU computation
         self._compute_visibility_map_kernel(
             visibility_map, view_height_voxel,
-            is_tree, is_solid, is_walkable, tree_att, att_cutoff
+            is_tree, is_solid, is_walkable, tree_att, att_cutoff,
+            int(include_building_roofs)
         )
         
-        # Return flipped result
         result = visibility_map.to_numpy()
-        return np.flipud(result)
+        return result
     
     def _setup_masks_from_voxel(
         self,
         voxel_data: np.ndarray,
-        is_tree: ti.template(),
-        is_solid: ti.template(),
-        is_walkable: ti.template()
+        include_roofs: bool,
+        is_tree,
+        is_solid,
+        is_walkable
     ):
         """Setup tree, solid, and walkable masks from voxel data."""
-        self._setup_masks_kernel(voxel_data, is_tree, is_solid, is_walkable)
+        self._setup_masks_kernel(voxel_data, int(include_roofs), is_tree, is_solid, is_walkable)
     
     @ti.kernel
     def _init_walkable_from_domain(
@@ -148,6 +150,7 @@ class LandmarkVisibilityCalculator:
     def _setup_masks_kernel(
         self,
         voxel_data: ti.types.ndarray(),
+        include_roofs: ti.i32,
         is_tree: ti.template(),
         is_solid: ti.template(),
         is_walkable: ti.template()
@@ -172,8 +175,11 @@ class LandmarkVisibilityCalculator:
             walkable = 1
             if val == 7 or val == 8 or val == 9:  # Water
                 walkable = 0
-            elif val < 0:  # Ground, trees, buildings, landmarks, etc.
-                walkable = 0
+            elif val < 0:
+                if include_roofs == 1 and val == -3:
+                    walkable = 1
+                else:
+                    walkable = 0
             is_walkable[i, j, k] = walkable
     
     @ti.kernel
@@ -185,46 +191,55 @@ class LandmarkVisibilityCalculator:
         is_solid: ti.template(),
         is_walkable: ti.template(),
         tree_att: ti.f32,
-        att_cutoff: ti.f32
+        att_cutoff: ti.f32,
+        include_roofs: ti.i32
     ):
         """Compute landmark visibility map using GPU parallel processing."""
         for x, y in visibility_map:
-            # Find observer position (first air voxel above a solid surface)
             observer_z = -1
             surface_walkable = 0
-            for z in range(1, self.nz):
-                val_above = is_solid[x, y, z] + is_tree[x, y, z]
-                val_below = is_solid[x, y, z-1] + is_tree[x, y, z-1]
-                
-                if val_above == 0 and val_below > 0:
-                    # Found ground level - check if walkable
-                    surface_walkable = is_walkable[x, y, z-1]
-                    observer_z = z + view_height_voxel
-                    break
-            
-            # Mark as invalid if no observer position found or surface not walkable
-            # (water, building tops, etc. are not walkable)
+
+            if include_roofs == 1:
+                # Topmost walkable surface: scan top-to-bottom.
+                for z_rev in range(self.nz - 1):
+                    z = self.nz - 1 - z_rev
+                    if z < 1:
+                        break
+                    val_above = is_solid[x, y, z] + is_tree[x, y, z]
+                    val_below = is_solid[x, y, z-1] + is_tree[x, y, z-1]
+                    if val_above == 0 and val_below > 0:
+                        if is_walkable[x, y, z-1] == 1:
+                            surface_walkable = 1
+                            observer_z = z + view_height_voxel
+                            break
+            else:
+                # First surface from bottom (original behaviour).
+                for z in range(1, self.nz):
+                    val_above = is_solid[x, y, z] + is_tree[x, y, z]
+                    val_below = is_solid[x, y, z-1] + is_tree[x, y, z-1]
+                    if val_above == 0 and val_below > 0:
+                        surface_walkable = is_walkable[x, y, z-1]
+                        observer_z = z + view_height_voxel
+                        break
+
             if observer_z < 0 or observer_z >= self.nz or surface_walkable == 0:
                 visibility_map[x, y] = ti.cast(float('nan'), ti.f32)
                 continue
-            
-            # Check visibility to any landmark
+
             visible = 0
             origin = Vector3(ti.cast(x, ti.f32), ti.cast(y, ti.f32), ti.cast(observer_z, ti.f32))
-            
+
             for lm in range(self._n_landmarks):
                 if visible == 0:
                     target = self._landmark_positions[lm]
-                    
                     vis = self._trace_to_landmark(
                         origin, target,
                         is_tree, is_solid,
                         tree_att, att_cutoff
                     )
-                    
                     if vis == 1:
                         visible = 1
-            
+
             visibility_map[x, y] = ti.cast(visible, ti.f32)
     
     @ti.func
@@ -335,7 +350,7 @@ def mark_building_by_id(
     
     Args:
         voxcity_grid_ori: 3D voxel class array
-        building_id_grid_ori: 2D array of building IDs (VoxCity format - needs flipud to match voxel_data)
+        building_id_grid_ori: 2D array of building IDs in uv layout
         ids: List of building IDs to mark
         mark: Marker value to use
     
@@ -344,9 +359,7 @@ def mark_building_by_id(
     """
     voxel_data = voxcity_grid_ori.copy()
     
-    # VoxCity building_id_grid is flipped relative to voxel_data coordinate system
-    # We need to flip it to align with voxel_data
-    building_id_grid_aligned = np.flipud(building_id_grid_ori)
+    building_id_grid_aligned = np.asarray(building_id_grid_ori)
     
     # Find positions where building IDs match
     positions = np.where(np.isin(building_id_grid_aligned, ids))
@@ -370,7 +383,7 @@ def compute_landmark_visibility(
 
     Notes:
         - Uses Taichi GPU ray tracing underneath.
-        - Returns a 2D map flipped with `np.flipud`, consistent with VoxCity.
+        - Returns a 2D map in uv layout, consistent with voxel_data.
     """
     from ..domain import Domain
 
@@ -391,7 +404,7 @@ def compute_landmark_visibility(
         import matplotlib.pyplot as plt
         import matplotlib.patches as mpatches
 
-        cmap = plt.cm.get_cmap(colormap, 2).copy()
+        cmap = plt.get_cmap(colormap, 2).copy()
         cmap.set_bad(color='lightgray')
         plt.figure(figsize=(10, 8))
         plt.imshow(visibility_map, origin='lower', cmap=cmap, vmin=0, vmax=1)

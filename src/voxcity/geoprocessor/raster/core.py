@@ -1,8 +1,10 @@
+import warnings
 import numpy as np
-from typing import Tuple, Dict, Any
-from shapely.geometry import Polygon
+from typing import List, Tuple, Dict, Any
+from shapely.geometry import Polygon, box
 
 from ..utils import initialize_geod, calculate_distance, normalize_to_one_meter
+from voxcity.utils.projector import GridGeom
 
 
 def apply_operation(arr: np.ndarray, meshsize: float) -> np.ndarray:
@@ -148,6 +150,72 @@ def create_cell_polygon(
     return Polygon([bottom_left, bottom_right, top_right, top_left])
 
 
+def compute_grid_geometry(rectangle_vertices, meshsize: float) -> GridGeom | None:
+    """
+    Compute full grid geometry from rectangle vertices and mesh size.
+
+    Returns a :class:`~voxcity.utils.projector.GridGeom` dict with keys:
+    origin, side_1, side_2, u_vec, v_vec, grid_size, adj_mesh, meshsize_m —
+    or *None* if inputs are insufficient.
+    """
+    if rectangle_vertices is None or len(rectangle_vertices) < 4:
+        return None
+
+    v0 = np.array(rectangle_vertices[0])
+    v1 = np.array(rectangle_vertices[1])
+    v3 = np.array(rectangle_vertices[3])
+    side_1 = v1 - v0
+    side_2 = v3 - v0
+
+    geod = initialize_geod()
+    dist_1 = calculate_distance(geod, v0[0], v0[1], v1[0], v1[1])
+    dist_2 = calculate_distance(geod, v0[0], v0[1], v3[0], v3[1])
+    u_vec = normalize_to_one_meter(side_1, dist_1)
+    v_vec = normalize_to_one_meter(side_2, dist_2)
+    grid_size, adj_mesh = calculate_grid_size(side_1, side_2, u_vec, v_vec, meshsize)
+
+    return {
+        "origin": v0,
+        "side_1": side_1,
+        "side_2": side_2,
+        "u_vec": u_vec,
+        "v_vec": v_vec,
+        "grid_size": grid_size,
+        "adj_mesh": adj_mesh,
+        "meshsize_m": float(meshsize),
+    }
+
+
+def compute_cell_center_coords(rectangle_vertices, meshsize: float) -> dict:
+    """
+    Compute (lon, lat) coordinates for each grid cell center.
+
+    Works correctly for both axis-aligned and rotated rectangles.
+    Cell (i, j) centre = origin + (i+0.5)*dx*u_vec + (j+0.5)*dy*v_vec.
+
+    Returns a dict with all keys from :func:`compute_grid_geometry` plus:
+    - ``lons`` : ndarray of shape *grid_size* with cell-centre longitudes
+    - ``lats`` : ndarray of shape *grid_size* with cell-centre latitudes
+
+    Returns *None* when *rectangle_vertices* is insufficient.
+    """
+    geom = compute_grid_geometry(rectangle_vertices, meshsize)
+    if geom is None:
+        return None
+
+    origin = geom["origin"]
+    u_vec = geom["u_vec"]
+    v_vec = geom["v_vec"]
+    nx, ny = geom["grid_size"]
+    dx, dy = geom["adj_mesh"]
+
+    ii, jj = np.meshgrid(np.arange(nx) + 0.5, np.arange(ny) + 0.5, indexing="ij")
+    lons = origin[0] + ii * dx * u_vec[0] + jj * dy * v_vec[0]
+    lats = origin[1] + ii * dx * u_vec[1] + jj * dy * v_vec[1]
+
+    return {**geom, "lons": lons, "lats": lats}
+
+
 def compute_grid_shape(rectangle_vertices, meshsize: float) -> Tuple[int, int]:
     """
     Compute the grid dimensions (rows, cols) for a given rectangle and mesh size.
@@ -162,19 +230,33 @@ def compute_grid_shape(rectangle_vertices, meshsize: float) -> Tuple[int, int]:
     Returns:
         Tuple of (grid_size_0, grid_size_1) representing grid dimensions.
     """
-    geod = initialize_geod()
-    vertex_0, vertex_1, vertex_3 = rectangle_vertices[0], rectangle_vertices[1], rectangle_vertices[3]
-    
-    dist_side_1 = calculate_distance(geod, vertex_0[0], vertex_0[1], vertex_1[0], vertex_1[1])
-    dist_side_2 = calculate_distance(geod, vertex_0[0], vertex_0[1], vertex_3[0], vertex_3[1])
-    
-    side_1 = np.array(vertex_1) - np.array(vertex_0)
-    side_2 = np.array(vertex_3) - np.array(vertex_0)
-    u_vec = normalize_to_one_meter(side_1, dist_side_1)
-    v_vec = normalize_to_one_meter(side_2, dist_side_2)
-    
-    grid_size, _ = calculate_grid_size(side_1, side_2, u_vec, v_vec, meshsize)
-    return grid_size
+    geom = compute_grid_geometry(rectangle_vertices, meshsize)
+    if geom is None:
+        return (1, 1)
+    return geom["grid_size"]
+
+
+def normalize_gdf_crs(gdf, assume_epsg: int = 4326):
+    """Return *gdf* re-projected to *assume_epsg*.
+
+    If the GeoDataFrame has no CRS, EPSG:4326 is assumed with a warning.
+    """
+    if gdf.crs is None:
+        warnings.warn(
+            f"GeoDataFrame has no CRS. Assuming EPSG:{assume_epsg}.",
+            UserWarning, stacklevel=2,
+        )
+        return gdf.set_crs(epsg=assume_epsg)
+    if gdf.crs.to_epsg() != assume_epsg:
+        return gdf.to_crs(epsg=assume_epsg)
+    return gdf
+
+
+def bbox_from_vertices(rectangle_vertices: List[Tuple[float, float]]) -> "box":
+    """Return a shapely box covering *rectangle_vertices* (lon, lat) pairs."""
+    lons = [c[0] for c in rectangle_vertices]
+    lats = [c[1] for c in rectangle_vertices]
+    return box(min(lons), min(lats), max(lons), max(lats))
 
 
 
