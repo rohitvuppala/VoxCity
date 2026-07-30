@@ -5,7 +5,14 @@ Provides:
 - ``save_voxcity`` / ``load_voxcity`` – pickle-based VoxCity model I/O
 - ``save_h5`` / ``load_h5`` – HDF5-based VoxCity model I/O (recommended)
 - ``save_results_h5`` / ``load_results_h5`` – HDF5-based combined model + results I/O
+- ``migrate_h5`` – one-shot converter from pre-v3 HDF5 files to the strict v3 format
 """
+
+FORMAT_V3 = 'voxcity_results.v3'
+
+# Save-time tolerance (degrees) between extras['rotation_angle'] and the
+# angle derived from rectangle_vertices before the mismatch is an error.
+_ROTATION_TOL_DEG = 0.1
 
 
 # =============================================================================
@@ -192,6 +199,100 @@ def load_h5(input_path):
     return results['voxcity']
 
 
+def migrate_h5(src, dst):
+    """Convert a pre-v3 VoxCity HDF5 file to the v3 format, one shot.
+
+    Copies *src* to *dst*, then stamps the v3 contract on the copy: the
+    ``axes`` attribute (root, ``voxcity`` group, ``voxcity/voxel_grid``
+    dataset), a derived ``rotation_angle``, and a structured root
+    ``rectangle_vertices`` dataset. Geometry comes from
+    ``extras_json['rectangle_vertices']`` when present, else an axis-aligned
+    rectangle is constructed from the ``bounds`` attribute (pre-v3 files
+    without stored vertices were produced axis-aligned).
+
+    Provenance attrs are recorded on *dst* so inferred geometry stays
+    auditable: ``migrated_from`` (the source's original ``__format__``, or
+    ``"unknown"``) and ``geometry_source`` (``"extras"`` or ``"bounds"``).
+
+    *src* is fully validated read-only before *dst* is written, so a failed
+    migration never overwrites an existing *dst*.
+
+    Raises
+    ------
+    ValueError
+        If *src* and *dst* are the same file (the converter never works
+        in place), *src* is already v3, or *src* has no usable geometry.
+    """
+    import os
+    import json
+    import shutil
+    import numpy as np
+
+    try:
+        import h5py
+    except ImportError:
+        raise ImportError(
+            "h5py is required for HDF5 save/load. "
+            "Install it with: pip install h5py"
+        )
+
+    from .utils.orientation import AXES_ATTR
+    from .geoprocessor.utils import compute_rotation_angle, normalize_rectangle_vertices
+
+    if os.path.abspath(str(src)) == os.path.abspath(str(dst)):
+        raise ValueError(
+            "migrate_h5 refuses to overwrite its input; pass a different dst"
+        )
+
+    # Validate src read-only and derive everything BEFORE touching dst, so a
+    # rejected migration can never clobber a pre-existing dst file.
+    with h5py.File(src, 'r') as f:
+        old_fmt = f.attrs.get('__format__', 'unknown')
+        if isinstance(old_fmt, bytes):
+            old_fmt = old_fmt.decode('utf-8')
+        old_fmt = str(old_fmt)
+        if old_fmt == FORMAT_V3:
+            raise ValueError(f"{src} is already a {FORMAT_V3} file")
+
+        extras = {}
+        if 'voxcity' in f and 'extras_json' in f['voxcity'].attrs:
+            extras = json.loads(f['voxcity'].attrs['extras_json'])
+
+        rect = extras.get('rectangle_vertices')
+        if rect:
+            source = 'extras'
+        else:
+            if 'bounds' not in f.attrs:
+                raise ValueError(
+                    f"{src}: cannot derive geometry — no rectangle_vertices "
+                    "in extras and no bounds attribute"
+                )
+            b = [float(x) for x in f.attrs['bounds']]
+            rect = [(b[0], b[1]), (b[0], b[3]), (b[2], b[3]), (b[2], b[1])]
+            source = 'bounds'
+
+    # Canonicalize (accepts a 5-point closed ring, enforces [SW,NW,NE,SE],
+    # validates lon/lat) exactly as save_results_h5 does.
+    rect_norm = normalize_rectangle_vertices(rect, warn=False)
+    rect_arr = np.asarray(rect_norm, dtype=np.float64)
+    rotation_angle = float(compute_rotation_angle(rect_norm))
+
+    # Validation passed — safe to write dst now.
+    shutil.copyfile(src, dst)
+    with h5py.File(dst, 'a') as f:
+        f.attrs['__format__'] = FORMAT_V3
+        f.attrs['axes'] = AXES_ATTR
+        f.attrs['rotation_angle'] = rotation_angle
+        f.attrs['migrated_from'] = old_fmt
+        f.attrs['geometry_source'] = source
+        f.create_dataset('rectangle_vertices', data=rect_arr)
+        if 'voxcity' in f:
+            f['voxcity'].attrs['axes'] = AXES_ATTR
+            if 'voxel_grid' in f['voxcity']:
+                f['voxcity']['voxel_grid'].attrs['axes'] = AXES_ATTR
+    return dst
+
+
 # =============================================================================
 # HDF5 save/load for VoxCity model + simulation results
 # =============================================================================
@@ -330,10 +431,13 @@ def save_results_h5(
                     'solar_cumulative': trimesh_obj,
                     'sky_view_factor': {'mesh': trimesh_obj, 'metadata': {...}},
                 },
+                'network': {
+                    'solar': edge_geodataframe,  # LineString edges + value columns
+                },
             }
 
-        Supported simulation types are ``'ground'`` and
-        ``'building_surface'``.  The legacy ``ground_results`` and
+        Supported simulation types are ``'ground'``, ``'building_surface'``
+        and ``'network'``.  The legacy ``ground_results`` and
         ``building_results`` arguments remain supported for saving one
         unnamed/default result of each type.
 
@@ -342,6 +446,9 @@ def save_results_h5(
     * Requires the ``h5py`` package (``pip install h5py``).
     * The file is self-contained – no pickle dependency at load time.
     * Datasets use ``compression='gzip'`` by default for compact files.
+    * Files are written in the ``voxcity_results.v3`` format: root attrs
+      ``axes``, ``rotation_angle`` and root dataset ``rectangle_vertices``
+      declare the coordinate contract (see voxcity.utils.orientation).
     """
     import os
     import json
@@ -363,15 +470,43 @@ def save_results_h5(
     os.makedirs(os.path.dirname(output_path) or '.', exist_ok=True)
 
     with h5py.File(output_path, 'w') as f:
-        # -- Root attributes ---------------------------------------------------
-        f.attrs['__format__'] = 'voxcity_results.v2' if simulation_results is not None else 'voxcity_results.v1'
+        # -- Root attributes (v3: self-describing axes + geometry) -------------
+        from .utils.orientation import AXES_ATTR
+        from .geoprocessor.utils import compute_rotation_angle, normalize_rectangle_vertices
+
+        extras_in = getattr(city, 'extras', None) or {}
+        rect = extras_in.get('rectangle_vertices')
+        if rect is None:
+            lon0, lat0, lon1, lat1 = city.voxels.meta.bounds
+            rect = [(lon0, lat0), (lon0, lat1), (lon1, lat1), (lon1, lat0)]
+        # Reuse the canonical validator: accepts 4 (lon, lat) pairs or a
+        # 5-point closed ring, and returns [SW, NW, NE, SE] order — the same
+        # ordering the generator used when it computed extras['rotation_angle'],
+        # so the mismatch guard below compares like with like.
+        rect_norm = normalize_rectangle_vertices(rect, warn=False)
+        rect_arr = np.asarray(rect_norm, dtype=np.float64)
+        rotation_angle = float(compute_rotation_angle(rect_norm))
+        extras_rot = extras_in.get('rotation_angle')
+        if extras_rot is not None and abs(float(extras_rot) - rotation_angle) > _ROTATION_TOL_DEG:
+            raise ValueError(
+                f"extras['rotation_angle'] = {float(extras_rot):.6f} deg disagrees with the "
+                f"angle derived from rectangle_vertices ({rotation_angle:.6f} deg) by more "
+                f"than {_ROTATION_TOL_DEG} deg; fix the model's extras before saving"
+            )
+
+        f.attrs['__format__'] = FORMAT_V3
+        f.attrs['axes'] = AXES_ATTR
+        f.attrs['rotation_angle'] = rotation_angle
         f.attrs['crs'] = city.voxels.meta.crs
         f.attrs['meshsize'] = city.voxels.meta.meshsize
         f.attrs['bounds'] = list(city.voxels.meta.bounds)
+        f.create_dataset('rectangle_vertices', data=rect_arr)
 
         # -- VoxCity model group -----------------------------------------------
         vc = f.create_group('voxcity')
+        vc.attrs['axes'] = AXES_ATTR
         vc.create_dataset('voxel_grid', data=np.asarray(city.voxels.classes), compression='gzip')
+        vc['voxel_grid'].attrs['axes'] = AXES_ATTR
         vc.create_dataset('building_height', data=np.asarray(city.buildings.heights), compression='gzip')
         vc.create_dataset('building_id', data=np.asarray(city.buildings.ids), compression='gzip')
         vc.create_dataset('dem', data=np.asarray(city.dem.elevation), compression='gzip')
@@ -473,6 +608,12 @@ def save_results_h5(
                 for result_name, result in building_surface_named.items():
                     result_group = building_root.create_group(_validate_h5_result_name(result_name))
                     _write_building_result_group(result_group, result)
+            network_named = simulation_results.get('network', {})
+            if network_named:
+                network_root = sim_root.create_group('network')
+                for result_name, result in network_named.items():
+                    result_group = network_root.create_group(_validate_h5_result_name(result_name))
+                    _write_network_result_group(result_group, result)
 
     print(f"VoxCity results saved to {output_path}")
 
@@ -503,16 +644,33 @@ def load_results_h5(input_path):
             nested dict of named simulation results grouped by simulation
             type, e.g. ``data['simulations']['ground']['solar_cumulative']``
             or ``data['simulations']['building_surface']['sky_view_factor']``.
+            Network results appear as
+            ``data['simulations']['network'][name]``, a dict with an
+            ``'edges'`` GeoDataFrame plus scalar metadata.
             Legacy top-level ``'ground'`` and ``'building'`` groups are also
             exposed as ``'default'`` entries in this nested structure.
         ``'meta'``
-            dict with ``'crs'``, ``'meshsize'``, ``'bounds'``.
+            dict with ``'crs'``, ``'meshsize'``, ``'bounds'``,
+            ``'rotation_angle'`` and ``'rectangle_vertices'``.
+
+    Raises
+    ------
+    ValueError
+        If the file does not declare the ``voxcity_results.v3`` format (via
+        the root ``__format__`` attribute) or otherwise fails the v3 axis
+        contract (see :func:`voxcity.utils.orientation.check_axes`). This
+        loader is strict: pre-v3 (e.g. ``voxcity_results.v2``) and foreign
+        HDF5 files are rejected outright, with the error message pointing
+        to :func:`migrate_h5` to convert the file once.
 
     Notes
     -----
     The returned ``'voxcity'`` object is a fully reconstructed
     :class:`VoxCity` dataclass – it can be passed directly to any
-    simulator or visualizer function.
+    simulator or visualizer function. Its ``.extras`` dict also carries
+    ``'rectangle_vertices'`` and ``'rotation_angle'``, taken from the
+    file's structured v3 geometry (these override any stale copies that
+    may exist in ``extras_json``).
     """
     import json
     import numpy as np
@@ -529,13 +687,43 @@ def load_results_h5(input_path):
 
     results = {}
 
+    from .utils.orientation import check_axes
+
     with h5py.File(input_path, 'r') as f:
+        # -- v3 contract (strict) ----------------------------------------------
+        fmt = f.attrs.get('__format__')
+        if isinstance(fmt, bytes):
+            fmt = fmt.decode('utf-8')
+        if fmt != FORMAT_V3:
+            raise ValueError(
+                f"{input_path}: not a {FORMAT_V3} file (found __format__={fmt!r}). "
+                "This voxcity version only loads v3 files; convert older VoxCity "
+                "files once with voxcity.io.migrate_h5(src, dst) or "
+                "'python -m voxcity.migrate <file>'."
+            )
+        check_axes(f)
+        if 'rotation_angle' not in f.attrs or 'rectangle_vertices' not in f:
+            raise ValueError(
+                f"{input_path}: declares {FORMAT_V3} but is missing required v3 "
+                "fields (rotation_angle attr and/or rectangle_vertices dataset); "
+                "the file may be truncated or corrupted."
+            )
+        rotation_angle = float(f.attrs['rotation_angle'])
+        rect_arr = f['rectangle_vertices'][:]
+        rect_list = [tuple(p) for p in rect_arr.tolist()]
+
         # -- Root metadata -----------------------------------------------------
         crs = str(f.attrs['crs'])
         meshsize = float(f.attrs['meshsize'])
         bounds = tuple(f.attrs['bounds'])
         meta = GridMetadata(crs=crs, bounds=bounds, meshsize=meshsize)
-        results['meta'] = {'crs': crs, 'meshsize': meshsize, 'bounds': bounds}
+        results['meta'] = {
+            'crs': crs,
+            'meshsize': meshsize,
+            'bounds': bounds,
+            'rotation_angle': rotation_angle,
+            'rectangle_vertices': rect_list,
+        }
 
         # -- VoxCity model -----------------------------------------------------
         vc = f['voxcity']
@@ -587,6 +775,10 @@ def load_results_h5(input_path):
             for k in vc['extras_np']:
                 extras[k] = vc['extras_np'][k][:]
 
+        # Structured v3 geometry wins over any stale extras_json copies
+        extras['rectangle_vertices'] = rect_list
+        extras['rotation_angle'] = rotation_angle
+
         voxels = VoxelGrid(classes=voxel_grid, meta=meta)
         buildings = BuildingGrid(
             heights=building_height,
@@ -633,6 +825,12 @@ def load_results_h5(input_path):
                     simulations['building_surface'][result_name] = _read_building_result_group(
                         sim_root['building_surface'][result_name], h5py
                     )
+            if 'network' in sim_root:
+                simulations['network'] = {}
+                for result_name in sim_root['network']:
+                    simulations['network'][result_name] = _read_network_result_group(
+                        sim_root['network'][result_name], h5py
+                    )
             results['simulations'] = simulations
 
         simulations = results.get('simulations', {})
@@ -666,7 +864,7 @@ def _validate_simulation_results(simulation_results):
     if not isinstance(simulation_results, dict):
         raise TypeError("simulation_results must be a dictionary")
 
-    supported_types = {'ground', 'building_surface'}
+    supported_types = {'ground', 'building_surface', 'network'}
     for simulation_type, named_results in simulation_results.items():
         if simulation_type not in supported_types:
             raise ValueError(f"Unsupported simulation result type: {simulation_type}")
@@ -755,6 +953,82 @@ def _read_building_result_group(group, h5py_module):
             continue
         if isinstance(group[key], h5py_module.Dataset):
             result[key] = group[key][:]
+
+    for key, value in group.attrs.items():
+        result[key] = _decode_attr(value)
+    return result
+
+
+def _write_network_result_group(group, result):
+    """Write one network simulation result (edge GeoDataFrame) to an HDF5 group.
+
+    ``result`` may be a GeoDataFrame of edges, or a dict with an ``'edges'``
+    GeoDataFrame plus an optional ``'metadata'`` dict of JSON-serializable
+    scalars. Edges are stored as GeoParquet bytes.
+    """
+    import io as _io
+    import numpy as np
+
+    try:
+        import geopandas as gpd  # noqa: F401
+    except ImportError:
+        raise ImportError(
+            "geopandas is required to save network simulation results. "
+            "Install it with: pip install geopandas"
+        )
+
+    if hasattr(result, 'geometry') and hasattr(result, 'columns'):
+        edges = result
+        meta_dict = {}
+    elif isinstance(result, dict):
+        edges = result.get('edges')
+        meta_dict = result.get('metadata') or {}
+        if edges is None:
+            raise ValueError("Network results dict must contain an 'edges' GeoDataFrame")
+    else:
+        raise TypeError(
+            "Network results must be a GeoDataFrame or a dict with an 'edges' key"
+        )
+
+    buf = _io.BytesIO()
+    try:
+        edges.to_parquet(buf)
+    except Exception:
+        # Non-parquet-friendly object columns: stringify them and retry so the
+        # save still succeeds (mirrors the extras_gdf fallback).
+        buf = _io.BytesIO()
+        edges_clean = edges.copy()
+        geom_col = edges_clean.geometry.name
+        for col in edges_clean.columns:
+            if col == geom_col:
+                continue
+            if edges_clean[col].dtype == object:
+                edges_clean[col] = edges_clean[col].apply(
+                    lambda x: x.decode('utf-8', 'replace')
+                    if isinstance(x, (bytes, bytearray))
+                    else ('' if x is None else str(x))
+                )
+        edges_clean.to_parquet(buf)
+
+    group.create_dataset('edges', data=np.void(buf.getvalue()))
+
+    for key, value in meta_dict.items():
+        if _is_attr_serializable(value):
+            _store_attr(group.attrs, key, value)
+
+
+def _read_network_result_group(group, h5py_module):
+    """Read one network simulation result from an HDF5 group."""
+    import io as _io
+
+    result = {}
+    if 'edges' in group:
+        try:
+            import geopandas as gpd
+            raw = bytes(group['edges'][()])
+            result['edges'] = gpd.read_parquet(_io.BytesIO(raw))
+        except ImportError:
+            pass  # geopandas not installed – skip edge GeoDataFrame
 
     for key, value in group.attrs.items():
         result[key] = _decode_attr(value)

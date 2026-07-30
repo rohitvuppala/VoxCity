@@ -40,7 +40,7 @@ html, body, #root {
   height: 56px;
   background: var(--vc-surface);
   border-bottom: 1px solid var(--vc-ring);
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.04);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.03);
   flex-shrink: 0;
 }
 
@@ -213,6 +213,25 @@ input:focus, select:focus {
   font-size: 0.8rem;
 }
 
+/* Compact chip-sized button (DXF layer toggles, import mode switch). */
+.btn-xs {
+  padding: 0.2rem 0.55rem;
+  font-size: 0.72rem;
+  border-radius: 6px;
+  gap: 0.25rem;
+}
+
+/* Muted/inactive variant — pairs with .btn-primary as the "off" toggle state. */
+.btn-ghost {
+  background: transparent;
+  border-color: var(--vc-ring);
+  color: var(--vc-muted);
+}
+.btn-ghost:hover {
+  background: var(--vc-accent-soft);
+  color: var(--vc-text);
+}
+
 /* ── Alerts / status ──────────────────────────────── */
 .alert {
   padding: 0.6rem 1rem;
@@ -264,7 +283,6 @@ input:focus, select:focus {
   min-height: 500px;
   height: 100%;
   position: relative;
-  border-radius: 8px;
   overflow: hidden;
 }
 
@@ -622,8 +640,6 @@ input:focus, select:focus {
   flex: 1 1 auto;
   width: 100%;
   min-height: 0;
-  border: 1px solid var(--vc-ring);
-  border-radius: 8px;
   overflow: hidden;
 }
 
@@ -631,10 +647,8 @@ input:focus, select:focus {
   display: flex;
   flex-direction: column;
   overflow: hidden;
-}
-
-.visual-panel > h2 {
-  min-height: 2rem;
+  position: relative;
+  padding: 0;
 }
 
 .visual-frame {
@@ -642,15 +656,21 @@ input:focus, select:focus {
   min-height: 0;
   display: flex;
   flex-direction: column;
-  border-radius: 8px;
   overflow: hidden;
 }
 
 .visual-frame > * {
   flex: 1 1 auto;
   min-height: 0;
-  border-radius: inherit;
   overflow: hidden;
+}
+
+/* Empty/loading messages centre themselves on the bare card surface. */
+.visual-frame > .alert,
+.visual-frame > .guided-status {
+  flex: 0 0 auto;
+  margin: auto;
+  max-width: 80%;
 }
 
 .building-height-label {
@@ -879,15 +899,16 @@ input:focus, select:focus {
   margin-top: 0.55rem;
 }
 
+/* Floats the Display (表示) menu over the map's top-right corner so the 2D
+   editor fills its card flush — no reserved header row. */
 .plan-panel-header {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 1200;
   display: flex;
   align-items: flex-start;
-  justify-content: space-between;
   gap: 0.75rem;
-  min-height: 2.4rem;
-  margin-bottom: 0.75rem;
-  position: relative;
-  z-index: 1200;
 }
 
 .plan-panel-header h2 {
@@ -943,11 +964,11 @@ input:focus, select:focus {
 }
 
 /* ── Zoning ─────────────────────────────────────────────── */
-.zone-list { display: flex; flex-direction: column; gap: 4px; margin-top: 12px; }
-.zone-row  { display: flex; align-items: center; gap: 8px; padding: 4px 6px; border-radius: 4px; cursor: pointer; }
+.zone-list { display: flex; flex-direction: column; gap: 6px; margin-top: 12px; }
+.zone-row  { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 6px 8px; padding: 6px; border-radius: 4px; cursor: pointer; }
 .zone-row.selected { background: rgba(0, 0, 0, 0.06); }
 .zone-row .swatch  { width: 14px; height: 14px; border-radius: 3px; flex: 0 0 14px; border: 1px solid rgba(0,0,0,0.2); cursor: pointer; }
-.zone-row .name    { flex: 1; }
+.zone-row .name    { flex: 1 1 0; min-width: 0; }
 .zone-row .zone-type-badge { flex: 0 0 auto; min-width: 32px; padding: 1px 6px; border-radius: 4px; border: 1px solid rgba(0,0,0,0.1); background: rgba(0,0,0,0.05); color: #334155; font-size: 0.72rem; font-weight: 700; line-height: 1.45; text-align: center; }
 .zone-row .zone-type-badge.two-d { background: rgba(37, 99, 235, 0.12); border-color: rgba(37, 99, 235, 0.22); color: #1e3a8a; }
 .zone-row .zone-type-badge.building { background: rgba(5, 150, 105, 0.13); border-color: rgba(5, 150, 105, 0.24); color: #064e3b; }
@@ -965,7 +986,7 @@ input:focus, select:focus {
 .zone-stats-table { margin-top: 12px; font-size: 13px; }
 .zone-stats-table .header { font-weight: 600; margin-bottom: 4px; }
 .zone-stats-table table { width: 100%; border-collapse: collapse; }
-.zone-stats-table th, .zone-stats-table td { padding: 4px 6px; text-align: right; border-bottom: 1px solid rgba(0,0,0,0.08); }
+.zone-stats-table th, .zone-stats-table td { padding: 4px 6px; text-align: right; border-bottom: 1px solid rgba(0,0,0,0.08); white-space: nowrap; }
 .zone-stats-table th:first-child, .zone-stats-table td:first-child { text-align: left; }
 .zone-stats-table tr.muted td { color: #888; }
 .zone-stats-table .swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; vertical-align: middle; }
@@ -1147,4 +1168,26 @@ input:focus, select:focus {
 }
 .role-table select {
   min-width: 92px;
+}
+
+/* Language toggle (i18n) */
+.lang-toggle {
+  display: inline-flex;
+  margin-left: auto;
+  gap: 2px;
+  border: 1px solid var(--vc-ring, #F0F0F0);
+  border-radius: 6px;
+  overflow: hidden;
+}
+.lang-btn {
+  padding: 4px 10px;
+  font-size: 0.78rem;
+  background: transparent;
+  border: none;
+  cursor: pointer;
+  color: var(--vc-muted, #9CA3AF);
+}
+.lang-btn.active {
+  background: var(--vc-accent, #6666FF);
+  color: #fff;
 }

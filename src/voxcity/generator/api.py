@@ -13,11 +13,10 @@ from ..downloader.osm import load_gdf_from_openstreetmap
 from ..downloader.eubucco import load_gdf_from_eubucco
 from ..downloader.overture import load_gdf_from_overture
 from ..downloader.gba import load_gdf_from_gba
-from ..downloader.gee import (
-    get_roi,
-    save_geotiff_open_buildings_temporal,
-    save_geotiff_dsm_minus_dtm,
-)
+# NOTE: ``..downloader.gee`` (ee/geemap, ~2.4 s) and ``..visualizer.grids``
+# (plotting stack) are imported lazily, locally, where they are actually
+# used below — importing them here would leak that cost into every
+# ``import voxcity.generator``.
 
 from ..geoprocessor.raster import (
     create_building_height_grid_from_gdf_polygon,
@@ -26,12 +25,15 @@ from ..geoprocessor.raster import (
 )
 from ..utils.lc import get_land_cover_classes
 from ..geoprocessor.io import get_gdf_from_gpkg
-from ..geoprocessor.utils import normalize_rectangle_vertices
-from ..visualizer.grids import visualize_numerical_grid
+from ..geoprocessor.utils import normalize_rectangle_vertices, compute_rotation_angle
 from ..utils.logging import get_logger
 
 
 _logger = get_logger(__name__)
+
+# Backwards-compatible alias: rotation-angle computation now lives in
+# geoprocessor.utils (io.py needs it without importing the generator).
+_compute_rotation_angle = compute_rotation_angle
 
 _SOURCE_URLS = {
     # General
@@ -84,40 +86,6 @@ def _center_of_rectangle(rectangle_vertices):
     lons = [p[0] for p in rectangle_vertices]
     lats = [p[1] for p in rectangle_vertices]
     return (sum(lons) / len(lons), sum(lats) / len(lats))
-
-
-def _compute_rotation_angle(rectangle_vertices):
-    """Return the rotation angle (degrees) of a rectangle from its vertices.
-
-    The angle is the clockwise bearing of the v0→v1 edge measured in Web
-    Mercator space.  For an axis-aligned rectangle (v0=SW, v1=NW) the edge
-    points due north and the returned angle is 0.  Angles are wrapped to
-    (-180, 180].
-    """
-    import math
-    from pyproj import Transformer
-
-    if rectangle_vertices is None or len(rectangle_vertices) < 2:
-        return 0
-
-    to_merc = Transformer.from_crs("EPSG:4326", "EPSG:3857", always_xy=True)
-    x0, y0 = to_merc.transform(rectangle_vertices[0][0], rectangle_vertices[0][1])
-    x1, y1 = to_merc.transform(rectangle_vertices[1][0], rectangle_vertices[1][1])
-    dx = x1 - x0
-    dy = y1 - y0
-
-    # atan2(east, north) gives clockwise-from-north bearing
-    angle_deg = math.degrees(math.atan2(dx, dy))
-
-    # Snap near-zero values to exactly 0 (floating-point noise)
-    if abs(angle_deg) < 1e-6:
-        return 0
-    # Wrap to (-180, 180]
-    if angle_deg > 180:
-        angle_deg -= 360
-    elif angle_deg <= -180:
-        angle_deg += 360
-    return round(angle_deg, 6)
 
 
 def _get_region_flags(rectangle_vertices):
@@ -458,7 +426,14 @@ def get_voxcity(rectangle_vertices, meshsize, building_source=None, land_cover_s
         terrain_gdf: Optional pre-loaded terrain GeoDataFrame
         **kwargs: Additional options for building, land cover, canopy, DEM, visualization, and I/O.
                   Performance options include:
-                  - parallel_download: bool, if True downloads run concurrently (default: False)
+                  - parallel_download: bool, if True downloads run concurrently (default: True; set False to force sequential downloads)
+                  - use_download_cache: bool, if True (default) vector downloads (OSM, MBFP,
+                    EUBUCCO, Overture, GBA) are cached on disk and re-runs of the same
+                    rectangle/source/params reuse the cached result instead of re-downloading.
+                    Cache dir resolves from VOXCITY_CACHE_DIR env var, else ~/.voxcity/cache.
+                    Set False to always download fresh.
+                  - force_refresh: bool, if True bypasses any existing cache entry and
+                    re-downloads, refreshing the cache (default: False)
                   I/O options include:
                   - output_dir: Directory for intermediate/downloaded data (default: "output")
                   - save_path: Full file path to save the VoxCity object (overrides output_dir default)
@@ -564,7 +539,12 @@ def get_voxcity(rectangle_vertices, meshsize, building_source=None, land_cover_s
             dem_source = auto_sources['dem_source']
         if building_complementary_source is None:
             building_complementary_source = auto_sources.get('building_complementary_source', 'None')
-        
+
+        # A raster-only base source has no vector footprints for a complementary
+        # raster to merge into; never pair one with it, even auto-selected.
+        if building_source in _RASTER_ONLY_SOURCES and building_complementary_source not in (None, 'None'):
+            building_complementary_source = 'None'
+
         # Auto-set complement height if not provided
         if 'building_complement_height' not in kwargs:
             kwargs['building_complement_height'] = 10
@@ -636,7 +616,7 @@ def get_voxcity(rectangle_vertices, meshsize, building_source=None, land_cover_s
     io_options = {k: v for k, v in kwargs.items() if k in io_keys}
 
     # Parallel download mode
-    parallel_download = kwargs.get("parallel_download", False)
+    parallel_download = kwargs.get("parallel_download", True)
 
     cfg = PipelineConfig(
         rectangle_vertices=rectangle_vertices,
@@ -725,6 +705,13 @@ def get_voxcity(rectangle_vertices, meshsize, building_source=None, land_cover_s
 
 
 def get_voxcity_CityGML(rectangle_vertices, land_cover_source, canopy_height_source, meshsize, url_citygml=None, citygml_path=None, **kwargs):
+    from ..downloader.gee import (
+        get_roi,
+        save_geotiff_open_buildings_temporal,
+        save_geotiff_dsm_minus_dtm,
+    )
+    from ..visualizer.grids import visualize_numerical_grid
+
     if rectangle_vertices is not None:
         rectangle_vertices = normalize_rectangle_vertices(rectangle_vertices)
 
@@ -789,18 +776,24 @@ def get_voxcity_CityGML(rectangle_vertices, land_cover_source, canopy_height_sou
 
     if (building_complementary_source is not None) and (building_complementary_source != "None"):
         floor_height = kwargs.get("floor_height", 3.0)
+        # Forward the on-disk download cache controls to the @cached_download
+        # downloader calls below (consumed there, not by this function).
+        _cache_kwargs = {
+            "use_download_cache": kwargs.get("use_download_cache", True),
+            "force_refresh": kwargs.get("force_refresh", False),
+        }
         if building_complementary_source == 'Microsoft Building Footprints':
-            gdf_comp = get_mbfp_gdf(kwargs.get("output_dir", "output"), rectangle_vertices)
+            gdf_comp = get_mbfp_gdf(kwargs.get("output_dir", "output"), rectangle_vertices, **_cache_kwargs)
         elif building_complementary_source == 'OpenStreetMap':
-            gdf_comp = load_gdf_from_openstreetmap(rectangle_vertices, floor_height=floor_height)
+            gdf_comp = load_gdf_from_openstreetmap(rectangle_vertices, floor_height=floor_height, **_cache_kwargs)
         elif building_complementary_source == 'EUBUCCO v0.1':
-            gdf_comp = load_gdf_from_eubucco(rectangle_vertices, kwargs.get("output_dir", "output"))
+            gdf_comp = load_gdf_from_eubucco(rectangle_vertices, kwargs.get("output_dir", "output"), **_cache_kwargs)
         elif building_complementary_source == 'Overture':
-            gdf_comp = load_gdf_from_overture(rectangle_vertices, floor_height=floor_height)
+            gdf_comp = load_gdf_from_overture(rectangle_vertices, floor_height=floor_height, **_cache_kwargs)
         elif building_complementary_source in ("GBA", "Global Building Atlas"):
             clip_gba = kwargs.get("gba_clip", False)
             gba_download_dir = kwargs.get("gba_download_dir")
-            gdf_comp = load_gdf_from_gba(rectangle_vertices, download_dir=gba_download_dir, clip_to_rectangle=clip_gba)
+            gdf_comp = load_gdf_from_gba(rectangle_vertices, download_dir=gba_download_dir, clip_to_rectangle=clip_gba, **_cache_kwargs)
         elif building_complementary_source == 'Local file':
             comp_path = kwargs.get("building_complementary_path")
             if comp_path is not None:

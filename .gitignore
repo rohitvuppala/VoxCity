@@ -28,6 +28,7 @@ wheels/
 *.egg
 app/data/
 reference/
+!docs/reference/
 output/
 data/
 
@@ -130,6 +131,9 @@ app/output/
 app/cache/
 .superpowers/
 
+# Root-level download/experiment cache
+/cache/
+
 
 # Git worktrees
 .worktrees/
@@ -140,3 +144,5 @@ app/cache/
 
 # Local agent/editor settings
 .claude/settings.local.json
+
+.scratch/

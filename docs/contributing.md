@@ -1,2 +1,3 @@
-```{include} ../CONTRIBUTING.rst
+```{eval-rst}
+.. include:: ../CONTRIBUTING.rst
 ```

@@ -1,2 +1,3 @@
-```{include} ../HISTORY.rst
+```{eval-rst}
+.. include:: ../HISTORY.rst
 ```

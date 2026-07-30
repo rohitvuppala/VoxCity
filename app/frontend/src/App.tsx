@@ -12,12 +12,15 @@ import StartSplash, { SPLASH_DISMISSED_KEY } from './components/StartSplash';
 import type { RestoredFrontendState } from './lib/sessionRestore';
 export type { RestoredFrontendState };
 import type { SessionLoadSummary } from './api';
+import { parseShareToken } from './lib/shareLink';
+import { parsePersistedFrontendState, buildRestoredFrontendState } from './lib/sessionRestore';
 import {
   MapPin, Layers, Pencil, Grid3x3, Sun, Camera,
   Landmark as LandmarkIcon, FolderOpen, Boxes,
 } from 'lucide-react';
 import type { Zone } from './types/zones';
-import { healthCheck, resetSession, getModelInfo } from './api';
+import { useT, useLanguage, type TranslationKey } from './i18n';
+import { healthCheck, resetSession, getModelInfo, loadShare } from './api';
 
 const TABS = [
   { id: 'area',       label: 'Target',   Icon: MapPin },
@@ -34,7 +37,10 @@ const TABS = [
 type TabId = (typeof TABS)[number]['id'];
 
 const App: React.FC = () => {
+  const initialShareToken = parseShareToken(window.location.pathname);
   const [activeTab, setActiveTab] = useState<TabId>('area');
+  const t = useT();
+  const { lang, setLang } = useLanguage();
   const [rectangle, setRectangle] = useState<number[][] | null>(null);
   const [figureJson, setFigureJson] = useState('');
   const [editFigureJson, setEditFigureJson] = useState('');
@@ -51,7 +57,13 @@ const App: React.FC = () => {
   const [viewRunNonce, setViewRunNonce] = useState(0);
   const [landmarkRunNonce, setLandmarkRunNonce] = useState(0);
 
+  const shareTokenRef = useRef<string | null>(initialShareToken);
+  const [shareLoad, setShareLoad] = useState<{ status: 'idle' | 'loading' | 'error'; message?: string }>(
+    () => (initialShareToken ? { status: 'loading' } : { status: 'idle' }),
+  );
+
   const [splashOpen, setSplashOpen] = useState(() => {
+    if (initialShareToken) return false;
     try { return localStorage.getItem(SPLASH_DISMISSED_KEY) !== '1'; } catch { return true; }
   });
   const [initialResetPending, setInitialResetPending] = useState(true);
@@ -165,11 +177,54 @@ const App: React.FC = () => {
         }
       })
       .catch(() => {})
+      .then(() => {
+        const token = shareTokenRef.current;
+        if (!token) return;
+        return loadShare(token)
+          .then((summary) => {
+            const persisted = parsePersistedFrontendState(summary.frontend_state);
+            const { restored } = buildRestoredFrontendState(persisted);
+            handleSessionLoaded(summary, restored);
+            window.history.replaceState(null, '', '/');
+            setShareLoad({ status: 'idle' });
+          })
+          .catch((err: any) => {
+            setShareLoad({ status: 'error', message: err?.message ?? String(err) });
+          });
+      })
       .finally(() => setInitialResetPending(false));
   }, []);
 
   return (
     <div className="app-container">
+      {shareLoad.status !== 'idle' && (
+        <div
+          style={{
+            position: 'fixed', inset: 0, zIndex: 2000,
+            display: 'flex', alignItems: 'center', justifyContent: 'center',
+            background: 'rgba(255, 255, 255, 0.96)',
+          }}
+        >
+          {shareLoad.status === 'loading' ? (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }} role="status" aria-live="polite">
+              <span className="spinner" />
+              {t('shareLoad.loading')}
+            </div>
+          ) : (
+            <div style={{ textAlign: 'center', maxWidth: 420 }} role="alert" aria-live="assertive">
+              <p style={{ fontWeight: 600 }}>{t('shareLoad.failedTitle')}</p>
+              <p style={{ margin: '8px 0 16px' }}>{shareLoad.message}</p>
+              <button
+                className="btn btn-primary"
+                type="button"
+                onClick={() => { window.history.replaceState(null, '', '/'); setShareLoad({ status: 'idle' }); }}
+              >
+                {t('shareLoad.startFresh')}
+              </button>
+            </div>
+          )}
+        </div>
+      )}
       <StartSplash
         open={splashOpen}
         onClose={() => setSplashOpen(false)}
@@ -189,11 +244,27 @@ const App: React.FC = () => {
                 onClick={() => setActiveTab(tab.id)}
               >
                 <Icon size={14} aria-hidden="true" />
-                <span>{tab.label}</span>
+                <span>{t(`nav.${tab.id}` as TranslationKey)}</span>
               </button>
             );
           })}
         </nav>
+        <div className="lang-toggle" role="group" aria-label={t('language.label')}>
+          <button
+            type="button"
+            className={`lang-btn ${lang === 'en' ? 'active' : ''}`}
+            onClick={() => setLang('en')}
+          >
+            {t('language.english')}
+          </button>
+          <button
+            type="button"
+            className={`lang-btn ${lang === 'ja' ? 'active' : ''}`}
+            onClick={() => setLang('ja')}
+          >
+            {t('language.japanese')}
+          </button>
+        </div>
       </header>
 
       {/* Tab content */}

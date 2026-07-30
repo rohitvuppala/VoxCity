@@ -8,19 +8,9 @@ from ..downloader.eubucco import load_gdf_from_eubucco
 from ..downloader.overture import load_gdf_from_overture
 from ..downloader.gba import load_gdf_from_gba
 
-from ..downloader.gee import (
-    initialize_earth_engine,
-    get_roi,
-    get_ee_image_collection,
-    get_ee_image,
-    save_geotiff,
-    get_dem_image,
-    save_geotiff_esa_land_cover,
-    save_geotiff_esri_landcover,
-    save_geotiff_dynamic_world_v1,
-    save_geotiff_open_buildings_temporal,
-    save_geotiff_dsm_minus_dtm,
-)
+# NOTE: ``..downloader.gee`` is imported lazily (locally, per function) below.
+# It pulls in ``ee``/``geemap`` (~2.4 s combined); importing it eagerly here
+# would leak that cost into every ``import voxcity.generator``.
 
 from ..geoprocessor.raster import (
     process_grid,
@@ -36,7 +26,6 @@ from ..geoprocessor.raster import (
 from ..utils.lc import convert_land_cover_array, get_land_cover_classes, get_source_class_descriptions
 from ..geoprocessor.io import get_gdf_from_gpkg
 from ..geoprocessor.utils import normalize_rectangle_vertices
-from ..visualizer.grids import visualize_land_cover_grid, visualize_numerical_grid
 from ..utils.logging import get_logger
 from ..errors import ProcessingError
 
@@ -50,6 +39,16 @@ def get_last_effective_land_cover_source():
 
 
 def get_land_cover_grid(rectangle_vertices, meshsize, source, output_dir, print_class_info=True, **kwargs):
+    from ..downloader.gee import (
+        initialize_earth_engine,
+        get_roi,
+        get_ee_image_collection,
+        save_geotiff,
+        save_geotiff_esa_land_cover,
+        save_geotiff_esri_landcover,
+        save_geotiff_dynamic_world_v1,
+    )
+
     if rectangle_vertices is not None:
         rectangle_vertices = normalize_rectangle_vertices(rectangle_vertices)
 
@@ -59,6 +58,13 @@ def get_land_cover_grid(rectangle_vertices, meshsize, source, output_dir, print_
         _logger.info(f"Data source: {source}")
         if print_class_info:
             _logger.info(get_source_class_descriptions(source))
+
+    # Forward the on-disk download cache controls to any @cached_download
+    # downloader calls below (they are consumed there, not by this function).
+    _cache_kwargs = {
+        "use_download_cache": kwargs.get("use_download_cache", True),
+        "force_refresh": kwargs.get("force_refresh", False),
+    }
 
     if source not in ["OpenStreetMap", "OpenEarthMapJapan"]:
         try:
@@ -87,18 +93,33 @@ def get_land_cover_grid(rectangle_vertices, meshsize, source, output_dir, print_
             if not quiet:
                 _logger.info("Urbanwatch coverage not found for AOI; falling back to OpenStreetMap (reason: %s)", e)
             effective_source = 'OpenStreetMap'
-            land_cover_gdf = load_land_cover_gdf_from_osm(rectangle_vertices)
+            land_cover_gdf = load_land_cover_gdf_from_osm(rectangle_vertices, **_cache_kwargs)
     elif source == 'ESA WorldCover':
         roi = get_roi(rectangle_vertices)
         save_geotiff_esa_land_cover(roi, geotiff_path)
+        if (not os.path.exists(geotiff_path)) or (os.path.getsize(geotiff_path) == 0):
+            raise ProcessingError(
+                f"{source} export produced no file at {geotiff_path}. The AOI may "
+                f"lack coverage for this dataset, or the Earth Engine export failed."
+            )
     elif source == 'ESRI 10m Annual Land Cover':
         esri_landcover_year = kwargs.get("esri_landcover_year")
         roi = get_roi(rectangle_vertices)
         save_geotiff_esri_landcover(roi, geotiff_path, year=esri_landcover_year)
+        if (not os.path.exists(geotiff_path)) or (os.path.getsize(geotiff_path) == 0):
+            raise ProcessingError(
+                f"{source} export produced no file at {geotiff_path}. The AOI may "
+                f"lack coverage for this dataset, or the Earth Engine export failed."
+            )
     elif source == 'Dynamic World V1':
         dynamic_world_date = kwargs.get("dynamic_world_date")
         roi = get_roi(rectangle_vertices)
         save_geotiff_dynamic_world_v1(roi, geotiff_path, dynamic_world_date)
+        if (not os.path.exists(geotiff_path)) or (os.path.getsize(geotiff_path) == 0):
+            raise ProcessingError(
+                f"{source} export produced no file at {geotiff_path}. The AOI may "
+                f"lack coverage for this dataset, or the Earth Engine export failed."
+            )
     elif source == 'OpenEarthMapJapan':
         ssl_verify = kwargs.get('ssl_verify', kwargs.get('verify', True))
         allow_insecure_ssl = kwargs.get('allow_insecure_ssl', False)
@@ -119,7 +140,13 @@ def get_land_cover_grid(rectangle_vertices, meshsize, source, output_dir, print_
                 "You can try setting ssl_verify=False or allow_http_fallback=True in kwargs."
             )
     elif source == 'OpenStreetMap':
-        land_cover_gdf = load_land_cover_gdf_from_osm(rectangle_vertices)
+        land_cover_gdf = load_land_cover_gdf_from_osm(rectangle_vertices, **_cache_kwargs)
+    else:
+        raise ValueError(
+            f"Unknown land_cover_source: {source!r}. Valid sources are: "
+            "'OpenStreetMap', 'OpenEarthMapJapan', 'ESA WorldCover', "
+            "'ESRI 10m Annual Land Cover', 'Dynamic World V1', 'Urbanwatch'."
+        )
 
     land_cover_classes = get_land_cover_classes(effective_source)
 
@@ -137,6 +164,7 @@ def get_land_cover_grid(rectangle_vertices, meshsize, source, output_dir, print_
 
     grid_vis = kwargs.get("gridvis", True)
     if grid_vis:
+        from ..visualizer.grids import visualize_land_cover_grid
         visualize_land_cover_grid(land_cover_grid_str, meshsize, color_map, land_cover_classes)
 
     # Record effective source for downstream consumers
@@ -148,6 +176,13 @@ def get_land_cover_grid(rectangle_vertices, meshsize, source, output_dir, print_
 
 
 def get_building_height_grid(rectangle_vertices, meshsize, source, output_dir, building_gdf=None, **kwargs):
+    from ..downloader.gee import (
+        initialize_earth_engine,
+        get_roi,
+        save_geotiff_open_buildings_temporal,
+        save_geotiff_dsm_minus_dtm,
+    )
+
     if rectangle_vertices is not None:
         rectangle_vertices = normalize_rectangle_vertices(rectangle_vertices)
 
@@ -160,6 +195,13 @@ def get_building_height_grid(rectangle_vertices, meshsize, source, output_dir, b
         _logger.info("Creating Building Height grid\n ")
         _logger.info(f"Base data source: {source}")
 
+    # Forward the on-disk download cache controls to any @cached_download
+    # downloader calls below (they are consumed there, not by this function).
+    _cache_kwargs = {
+        "use_download_cache": kwargs.get("use_download_cache", True),
+        "force_refresh": kwargs.get("force_refresh", False),
+    }
+
     os.makedirs(output_dir, exist_ok=True)
 
     if building_gdf is not None:
@@ -169,19 +211,19 @@ def get_building_height_grid(rectangle_vertices, meshsize, source, output_dir, b
     else:
         floor_height = kwargs.get("floor_height", 3.0)
         if source == 'Microsoft Building Footprints':
-            gdf = get_mbfp_gdf(output_dir, rectangle_vertices)
+            gdf = get_mbfp_gdf(output_dir, rectangle_vertices, **_cache_kwargs)
         elif source == 'OpenStreetMap':
-            gdf = load_gdf_from_openstreetmap(rectangle_vertices, floor_height=floor_height)
+            gdf = load_gdf_from_openstreetmap(rectangle_vertices, floor_height=floor_height, **_cache_kwargs)
         elif source == "Open Building 2.5D Temporal":
             building_height_grid, building_min_height_grid, building_id_grid, filtered_buildings = create_building_height_grid_from_open_building_temporal_polygon(meshsize, rectangle_vertices, output_dir)
         elif source == 'EUBUCCO v0.1':
-            gdf = load_gdf_from_eubucco(rectangle_vertices, output_dir)
+            gdf = load_gdf_from_eubucco(rectangle_vertices, output_dir, **_cache_kwargs)
         elif source == "Overture":
-            gdf = load_gdf_from_overture(rectangle_vertices, floor_height=floor_height)
+            gdf = load_gdf_from_overture(rectangle_vertices, floor_height=floor_height, **_cache_kwargs)
         elif source in ("GBA", "Global Building Atlas"):
             clip_gba = kwargs.get("gba_clip", False)
             gba_download_dir = kwargs.get("gba_download_dir")
-            gdf = load_gdf_from_gba(rectangle_vertices, download_dir=gba_download_dir, clip_to_rectangle=clip_gba)
+            gdf = load_gdf_from_gba(rectangle_vertices, download_dir=gba_download_dir, clip_to_rectangle=clip_gba, **_cache_kwargs)
         elif source == "Local file":
             _, extension = os.path.splitext(kwargs["building_path"])
             if extension == ".gpkg":
@@ -199,9 +241,19 @@ def get_building_height_grid(rectangle_vertices, meshsize, source, output_dir, b
     building_complement_height = kwargs.get("building_complement_height")
     overlapping_footprint = kwargs.get("overlapping_footprint", "auto")
 
-    if (building_complementary_source is None) or (building_complementary_source=='None'):
-        if source != "Open Building 2.5D Temporal":
-            building_height_grid, building_min_height_grid, building_id_grid, filtered_buildings = create_building_height_grid_from_gdf_polygon(gdf, meshsize, rectangle_vertices, complement_height=building_complement_height, overlapping_footprint=overlapping_footprint)
+    if source == "Open Building 2.5D Temporal" and building_gdf is None:
+        # Raster-only base source already produced the height grids above and
+        # has no vector `gdf` to merge a complementary raster into. Ignore any
+        # complementary source rather than dereferencing an unassigned `gdf`.
+        # (When a caller supplies building_gdf explicitly, fall through to the
+        # gdf-merge branches below so their provided footprints are used.)
+        if building_complementary_source not in (None, "", "None") and not quiet:
+            _logger.info(
+                "Ignoring complementary source %r: base source %r is raster-only (no vector footprints).",
+                building_complementary_source, source,
+            )
+    elif (building_complementary_source is None) or (building_complementary_source=='None'):
+        building_height_grid, building_min_height_grid, building_id_grid, filtered_buildings = create_building_height_grid_from_gdf_polygon(gdf, meshsize, rectangle_vertices, complement_height=building_complement_height, overlapping_footprint=overlapping_footprint)
     else:
         if building_complementary_source == "Open Building 2.5D Temporal":
             try:
@@ -227,17 +279,17 @@ def get_building_height_grid(rectangle_vertices, meshsize, source, output_dir, b
                 building_height_grid, building_min_height_grid, building_id_grid, filtered_buildings = create_building_height_grid_from_gdf_polygon(gdf, meshsize, rectangle_vertices, complement_height=building_complement_height, overlapping_footprint=overlapping_footprint)
         else:
             if building_complementary_source == 'Microsoft Building Footprints':
-                gdf_comp = get_mbfp_gdf(output_dir, rectangle_vertices)
+                gdf_comp = get_mbfp_gdf(output_dir, rectangle_vertices, **_cache_kwargs)
             elif building_complementary_source == 'OpenStreetMap':
-                gdf_comp = load_gdf_from_openstreetmap(rectangle_vertices, floor_height=floor_height)
+                gdf_comp = load_gdf_from_openstreetmap(rectangle_vertices, floor_height=floor_height, **_cache_kwargs)
             elif building_complementary_source == 'EUBUCCO v0.1':
-                gdf_comp = load_gdf_from_eubucco(rectangle_vertices, output_dir)
+                gdf_comp = load_gdf_from_eubucco(rectangle_vertices, output_dir, **_cache_kwargs)
             elif building_complementary_source == "Overture":
-                gdf_comp = load_gdf_from_overture(rectangle_vertices, floor_height=floor_height)
+                gdf_comp = load_gdf_from_overture(rectangle_vertices, floor_height=floor_height, **_cache_kwargs)
             elif building_complementary_source in ("GBA", "Global Building Atlas"):
                 clip_gba = kwargs.get("gba_clip", False)
                 gba_download_dir = kwargs.get("gba_download_dir")
-                gdf_comp = load_gdf_from_gba(rectangle_vertices, download_dir=gba_download_dir, clip_to_rectangle=clip_gba)
+                gdf_comp = load_gdf_from_gba(rectangle_vertices, download_dir=gba_download_dir, clip_to_rectangle=clip_gba, **_cache_kwargs)
             elif building_complementary_source == "Local file":
                 _, extension = os.path.splitext(kwargs["building_complementary_path"])
                 if extension == ".gpkg":
@@ -250,12 +302,21 @@ def get_building_height_grid(rectangle_vertices, meshsize, source, output_dir, b
     if grid_vis:
         building_height_grid_nan = building_height_grid.copy()
         building_height_grid_nan[building_height_grid_nan == 0] = np.nan
+        from ..visualizer.grids import visualize_numerical_grid
         visualize_numerical_grid(building_height_grid_nan, meshsize, "building height (m)", cmap='viridis', label='Value')
 
     return building_height_grid, building_min_height_grid, building_id_grid, filtered_buildings
 
 
 def get_canopy_height_grid(rectangle_vertices, meshsize, source, output_dir, **kwargs):
+    from ..downloader.gee import (
+        initialize_earth_engine,
+        get_roi,
+        get_ee_image_collection,
+        get_ee_image,
+        save_geotiff,
+    )
+
     if rectangle_vertices is not None:
         rectangle_vertices = normalize_rectangle_vertices(rectangle_vertices)
 
@@ -270,8 +331,18 @@ def get_canopy_height_grid(rectangle_vertices, meshsize, source, output_dir, **k
     if source == 'Static':
         land_cover_grid = kwargs.get('land_cover_like')
         if land_cover_grid is None:
-            # Minimal fallback if caller didn't provide land_cover_like
-            canopy_top = np.zeros((1, 1), dtype=float)
+            # No land-cover mask provided: return zero canopy at the correct
+            # grid shape so downstream shape checks hold for direct callers.
+            # (The parallel pipeline passes a 1x1 placeholder instead of None;
+            # that flows through the mask path below, and the resulting 1x1
+            # grid is the signal _run_parallel_downloads uses to recompute
+            # static canopy from the real land cover grid after the join.)
+            if rectangle_vertices is not None:
+                from ..geoprocessor.raster.core import compute_grid_shape
+                shape = compute_grid_shape(rectangle_vertices, meshsize)
+            else:
+                shape = (1, 1)
+            canopy_top = np.zeros(shape, dtype=float)
             trunk_height_ratio = kwargs.get('trunk_height_ratio')
             if trunk_height_ratio is None:
                 trunk_height_ratio = 11.76 / 19.98
@@ -298,6 +369,7 @@ def get_canopy_height_grid(rectangle_vertices, meshsize, source, output_dir, **k
         grid_vis = kwargs.get("gridvis", True)
         if grid_vis:
             vis = canopy_top.copy(); vis[vis == 0] = np.nan
+            from ..visualizer.grids import visualize_numerical_grid
             visualize_numerical_grid(vis, meshsize, "Tree canopy height (top)", cmap='Greens', label='Tree canopy height (m)')
         return canopy_top, canopy_bottom
 
@@ -319,6 +391,7 @@ def get_canopy_height_grid(rectangle_vertices, meshsize, source, output_dir, **k
         if grid_vis:
             vis = canopy_top.copy()
             vis[vis == 0] = np.nan
+            from ..visualizer.grids import visualize_numerical_grid
             visualize_numerical_grid(vis, meshsize, "Tree canopy height (top)", cmap='Greens', label='Tree canopy height (m)')
 
         return canopy_top, canopy_bottom
@@ -360,11 +433,19 @@ def get_canopy_height_grid(rectangle_vertices, meshsize, source, output_dir, **k
     if grid_vis:
         canopy_height_grid_nan = canopy_height_grid.copy()
         canopy_height_grid_nan[canopy_height_grid_nan == 0] = np.nan
+        from ..visualizer.grids import visualize_numerical_grid
         visualize_numerical_grid(canopy_height_grid_nan, meshsize, "Tree canopy height", cmap='Greens', label='Tree canopy height (m)')
     return canopy_height_grid, canopy_bottom_grid
 
 
 def get_dem_grid(rectangle_vertices, meshsize, source, output_dir, **kwargs):
+    from ..downloader.gee import (
+        initialize_earth_engine,
+        get_roi,
+        get_dem_image,
+        save_geotiff,
+    )
+
     if rectangle_vertices is not None:
         rectangle_vertices = normalize_rectangle_vertices(rectangle_vertices)
 
@@ -414,6 +495,7 @@ def get_dem_grid(rectangle_vertices, meshsize, source, output_dir, **kwargs):
 
     grid_vis = kwargs.get("gridvis", True)
     if grid_vis:
+        from ..visualizer.grids import visualize_numerical_grid
         visualize_numerical_grid(dem_grid, meshsize, title='Digital Elevation Model', cmap='terrain', label='Elevation (m)')
 
     return dem_grid

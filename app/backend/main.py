@@ -35,13 +35,21 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
 from .models import (
     AutoDetectSourcesRequest,
+    AuxiliaryLine,
     BuildingSurfaceGeometryResponse,
+    DxfLayerInfo,
+    DxfPlacement,
+    DxfPreviewLayer,
     ExportCitylesRequest,
     ExportGeotiffRequest,
     ExportObjRequest,
     GenerateRequest,
     GeocodeRequest,
     GeocodeResponse,
+    ImportDxfCommitRequest,
+    ImportDxfCommitResponse,
+    ImportDxfPreview,
+    ImportDxfUploadResponse,
     ImportObjCommitRequest,
     ImportObjCommitResponse,
     ImportObjGroup,
@@ -83,6 +91,7 @@ from .session_io import (
     parsed_session_temp_root,
     save_session_to_zip,
 )
+from .share import create_share, share_zip_path
 from .surface_zone_edges import build_surface_zone_edge_payloads
 from .surface_zones import stats_for_surface_zone, _surface_meta_from_cached_mesh, attach_surface_face_meta
 from .zoning import (
@@ -170,6 +179,13 @@ os.makedirs(BASE_OUTPUT_DIR, exist_ok=True)
 
 # In-memory registry of uploaded OBJ imports: import_id -> stored .obj path.
 import_obj_store: Dict[str, str] = {}
+
+from .dxf_import import parse_dxf, bake_polylines_to_lonlat, DxfParseError, ParsedDxf
+
+# import_id -> ParsedDxf (uploaded-but-not-yet-committed DXF documents).
+import_dxf_store: Dict[str, "ParsedDxf"] = {}
+
+_MAX_PREVIEW_SEGMENTS = 20000
 
 DEFAULT_TOKYO_EPW = config.DEFAULT_TOKYO_EPW
 CITYGML_PATH = config.CITYGML_PATH
@@ -835,6 +851,10 @@ def _reset_taichi_and_caches():
     app_state.clear_sim_results()
     app_state.last_base_fig_json = None
     app_state.last_hidden_classes = None
+    # Imported DXF overlay geometry belongs to the (now-cleared) grid; drop it
+    # and any pending, uncommitted DXF upload so a refresh truly starts fresh.
+    app_state.auxiliary_lines = []
+    import_dxf_store.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -907,6 +927,39 @@ async def load_session_endpoint(file: UploadFile = File(...)):
         shutil.rmtree(parsed_session_temp_root(parsed), ignore_errors=True)
 
 
+@app.post("/api/share")
+async def create_share_endpoint(frontend_state: Optional[str] = Form(None)):
+    """Persist a server-side share snapshot; return its token and URL path."""
+    try:
+        token = create_share(app_state, frontend_state=frontend_state)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"token": token, "path": f"/share/{token}"}
+
+
+@app.post("/api/share/{token}/load")
+async def load_share_endpoint(token: str):
+    """Load a persisted share snapshot into the global session."""
+    zip_path = share_zip_path(token)
+    if zip_path is None:
+        raise HTTPException(status_code=404, detail="Unknown share link.")
+    try:
+        with open(zip_path, "rb") as fh:
+            parsed = parse_session_zip(fh, max_bytes=_max_session_upload_bytes())
+    except SessionLoadError as exc:
+        raise HTTPException(
+            status_code=500, detail=f"Stored share is unreadable: {exc}"
+        ) from exc
+    try:
+        return apply_session_to_state(parsed, app_state)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500, detail=f"Failed to apply shared session: {exc}"
+        ) from exc
+    finally:
+        shutil.rmtree(parsed_session_temp_root(parsed), ignore_errors=True)
+
+
 @app.post("/api/geocode", response_model=GeocodeResponse)
 async def geocode_city(req: GeocodeRequest):
     """Geocode a city name using Nominatim."""
@@ -936,51 +989,36 @@ async def geocode_city(req: GeocodeRequest):
 async def rectangle_from_dimensions(req: RectangleFromDimensions):
     """Compute rectangle vertices from a center + width/height in meters.
 
-    When *rotation_deg* is non-zero the axis-aligned base rectangle is rotated
-    in Web Mercator (EPSG:3857) space around its centroid — matching the same
-    convention used by voxcity._rotate_vertices() in rectangle.py.
+    Corners are computed geodesically from the center (pyproj.Geod.fwd at the
+    bearing/distance of each rotated local-frame corner offset), so side
+    lengths match the requested dimensions to sub-millimetre at any rotation
+    and latitude. Rotating in a projected CRS distorts ground lengths with
+    latitude (a 900 m side became ~902 m at Tokyo at 45°, shifting the derived
+    grid size). Positive rotation_deg turns the v0→v1 edge to azimuth
+    +rotation_deg — same visual convention as voxcity._rotate_vertices().
     Vertices are returned in SW → NW → NE → SE order.
     """
     import math
-    from geopy import distance
-    from pyproj import Transformer
+    from pyproj import Geod
 
-    lat_c, lon_c = req.center_lat, req.center_lon
-    north = distance.distance(meters=req.height_m / 2.0).destination((lat_c, lon_c), bearing=0)
-    south = distance.distance(meters=req.height_m / 2.0).destination((lat_c, lon_c), bearing=180)
-    east = distance.distance(meters=req.width_m / 2.0).destination((lat_c, lon_c), bearing=90)
-    west = distance.distance(meters=req.width_m / 2.0).destination((lat_c, lon_c), bearing=270)
+    geod = Geod(ellps="WGS84")
+    half_w, half_h = req.width_m / 2.0, req.height_m / 2.0
 
-    # SW → NW → NE → SE
-    vertices: List[List[float]] = [
-        [west.longitude, south.latitude],
-        [west.longitude, north.latitude],
-        [east.longitude, north.latitude],
-        [east.longitude, south.latitude],
-    ]
+    # Local-frame corner offsets (x east, y north), SW → NW → NE → SE
+    corners = [(-half_w, -half_h), (-half_w, half_h), (half_w, half_h), (half_w, -half_h)]
 
-    if req.rotation_deg != 0.0:
-        to_merc = Transformer.from_crs("EPSG:4326", "EPSG:3857", always_xy=True)
-        to_geo  = Transformer.from_crs("EPSG:3857", "EPSG:4326", always_xy=True)
+    angle_rad = -math.radians(req.rotation_deg)
+    cos_a, sin_a = math.cos(angle_rad), math.sin(angle_rad)
 
-        # Project to Web Mercator
-        merc = [to_merc.transform(lon, lat) for lon, lat in vertices]
-
-        # Centroid in Mercator
-        cx = sum(x for x, _ in merc) / 4
-        cy = sum(y for _, y in merc) / 4
-
-        # Rotate: voxcity uses negative angle (positive deg = CCW in lon/lat frame)
-        angle_rad = -req.rotation_deg * math.pi / 180.0
-        cos_a, sin_a = math.cos(angle_rad), math.sin(angle_rad)
-        rotated = []
-        for x, y in merc:
-            dx, dy = x - cx, y - cy
-            rx = dx * cos_a - dy * sin_a + cx
-            ry = dx * sin_a + dy * cos_a + cy
-            rotated.append(to_geo.transform(rx, ry))
-
-        vertices = [[lon, lat] for lon, lat in rotated]
+    vertices: List[List[float]] = []
+    for x, y in corners:
+        rx = x * cos_a - y * sin_a
+        ry = x * sin_a + y * cos_a
+        lon, lat, _ = geod.fwd(
+            req.center_lon, req.center_lat,
+            math.degrees(math.atan2(rx, ry)), math.hypot(rx, ry),
+        )
+        vertices.append([lon, lat])
 
     return {"vertices": vertices}
 
@@ -2753,6 +2791,7 @@ async def model_geo():
                 "grid_size": [int(grid_geom["grid_size"][0]), int(grid_geom["grid_size"][1])],
             },
             "land_cover_source": lc_source,
+            "auxiliary_lines": list(app_state.auxiliary_lines),
             "building_geojson": building_fc,
             "canopy_geojson": canopy_fc,
             "land_cover_geojson": land_cover_fc,
@@ -3529,6 +3568,133 @@ async def import_obj_commit(req: ImportObjCommitRequest):
         n_window_voxels_added=int(n_window_added),
         warning=warning,
     )
+
+
+@app.post("/api/model/import_dxf/upload", response_model=ImportDxfUploadResponse)
+async def import_dxf_upload(file: UploadFile = File(...)):
+    """Parse an uploaded DXF into per-layer polylines + preview; register import_id."""
+    _require_model()
+    import uuid
+    data = await file.read()
+    try:
+        parsed = parse_dxf(data)
+    except DxfParseError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    import_id = uuid.uuid4().hex
+    parsed.file_name = file.filename or "import.dxf"
+    import_dxf_store[import_id] = parsed
+
+    total = sum(len(pl) for layer in parsed.layers for pl in layer.polylines)
+    stride = max(1, (total + _MAX_PREVIEW_SEGMENTS - 1) // _MAX_PREVIEW_SEGMENTS)
+    layer_infos: List[DxfLayerInfo] = []
+    preview_layers: List[DxfPreviewLayer] = []
+    for layer in parsed.layers:
+        n_seg = sum(max(0, len(pl) - 1) for pl in layer.polylines)
+        layer_infos.append(DxfLayerInfo(name=layer.name, color=layer.color, n_segments=n_seg))
+        preview_polys = layer.polylines if stride == 1 else [pl for i, pl in enumerate(layer.polylines) if i % stride == 0]
+        preview_layers.append(DxfPreviewLayer(name=layer.name, color=layer.color, polylines=preview_polys))
+
+    warning = None
+    if not parsed.layers:
+        if parsed.insert_count > 0:
+            warning = ("Supported geometry was found only inside block/INSERT references, which "
+                       "are not imported; no auxiliary lines were extracted.")
+        else:
+            warning = "No LINE/LWPOLYLINE/POLYLINE geometry found in the DXF."
+    elif parsed.detected_units is None:
+        warning = "DXF has no $INSUNITS; assuming meters — set the units before placing if that's wrong."
+
+    return ImportDxfUploadResponse(
+        import_id=import_id,
+        layers=layer_infos,
+        model_bounds=parsed.bounds,
+        model_center=parsed.center,
+        detected_units=parsed.detected_units,
+        preview=ImportDxfPreview(layers=preview_layers),
+        warning=warning,
+    )
+
+
+@app.post("/api/model/import_dxf/commit", response_model=ImportDxfCommitResponse)
+async def import_dxf_commit(req: ImportDxfCommitRequest):
+    """Bake the placed DXF polylines to lon/lat and store as auxiliary lines."""
+    _require_model()
+    import uuid
+    from voxcity.importer.transform import build_placement_transform
+    from voxcity.geoprocessor.draw._common import compute_grid_geometry
+
+    parsed = import_dxf_store.get(req.import_id)
+    if parsed is None:
+        raise HTTPException(status_code=404, detail="Unknown or expired import_id; please re-upload.")
+
+    p = req.placement
+    for name, vec, n in (("anchor_lonlat", p.anchor_lonlat, 2), ("anchor_model_point", p.anchor_model_point, 2), ("move", p.move, 2)):
+        if len(vec) != n or not all(math.isfinite(float(x)) for x in vec):
+            raise HTTPException(status_code=400, detail=f"{name} must be {n} finite numbers")
+    if not math.isfinite(float(p.rotation)):
+        raise HTTPException(status_code=400, detail="rotation must be finite")
+
+    rect = app_state.rectangle_vertices
+    if rect is None and isinstance(app_state.voxcity.extras, dict):
+        rect = app_state.voxcity.extras.get("rectangle_vertices")
+    if rect is None:
+        raise HTTPException(status_code=400, detail="Model has no rectangle_vertices")
+    grid_geom = compute_grid_geometry(rect, float(app_state.meshsize))
+    if grid_geom is None:
+        raise HTTPException(status_code=500, detail="compute_grid_geometry returned None")
+
+    try:
+        mat = build_placement_transform(
+            app_state.voxcity,
+            anchor_lonlat=(float(p.anchor_lonlat[0]), float(p.anchor_lonlat[1])),
+            anchor_elevation=0.0,   # DXF is 2D; height output ignored
+            anchor_model_point=(float(p.anchor_model_point[0]), float(p.anchor_model_point[1]), 0.0),
+            rotation=float(p.rotation),
+            move=(float(p.move[0]), float(p.move[1]), 0.0),
+            units=p.units,
+        )
+
+        new_lines: List[Dict[str, Any]] = []
+        file_name = parsed.file_name or "import.dxf"
+        for layer in parsed.layers:
+            if req.layer_visibility and req.layer_visibility.get(layer.name) is False:
+                continue
+            baked = bake_polylines_to_lonlat(layer.polylines, mat, grid_geom)
+            for ring in baked:
+                new_lines.append({
+                    "id": uuid.uuid4().hex,
+                    "file_name": file_name,
+                    "layer": layer.name,
+                    "color": layer.color,
+                    "points": ring,
+                })
+    except (ValueError, FileNotFoundError) as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    app_state.auxiliary_lines.extend(new_lines)
+    import_dxf_store.pop(req.import_id, None)
+
+    return ImportDxfCommitResponse(
+        auxiliary_lines=[AuxiliaryLine(**ln) for ln in new_lines],
+        warning=None if new_lines else "No visible layers were committed.",
+    )
+
+
+@app.delete("/api/model/auxiliary_lines")
+async def delete_auxiliary_lines(file_name: Optional[str] = None, id: Optional[str] = None):
+    """Clear auxiliary lines (all, or filtered by file_name/id). Idempotent."""
+    if file_name is None and id is None:
+        app_state.auxiliary_lines = []
+    else:
+        def _matches(ln: Dict[str, Any]) -> bool:
+            if file_name is not None and ln.get("file_name") == file_name:
+                return True
+            if id is not None and ln.get("id") == id:
+                return True
+            return False
+        app_state.auxiliary_lines = [ln for ln in app_state.auxiliary_lines if not _matches(ln)]
+    return {"auxiliary_lines": app_state.auxiliary_lines}
 
 
 # ---------------------------------------------------------------------------
